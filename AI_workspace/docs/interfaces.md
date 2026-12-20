@@ -20,10 +20,22 @@ $python = 'D:\Python_Envs\GISlanguage_task12\python.exe'
 ## 选课与规则（负责人和后端）
 
 - LoginService.login(username,password) 返回 success、user、role、message、promotion。学生登录自动转正，无容量限制。重复登录不重复写入。
-- CourseService.get_all_courses() 返回课程列表，get_courses() 返回教学班。TeachingService.create_teaching_class(course_id,teacher_id,semester_id,class_number,capacity,slots) 返回成功标志、消息、班级编号。slots 为星期索引 0–6、起止节次 1–12、地点组成的元组列表。每个班独立调用。update_teaching_class 修改班号、容量及时间地点。
+- CourseService.get_all_courses() 返回课程列表，get_courses() 返回教学班。TeachingService.create_teaching_class(course_id,teacher_id,semester_id,class_number,capacity,slots) 返回成功标志、消息、班级编号。slots 为星期索引 0–6、起止节次 1–12、地点组成的元组列表。每个班独立调用。新建对话框打开前调用 Session.reload()，候选课程来自完整课程库。仅教学班列表、本人课表与名单按当前教师筛选。update_teaching_class 修改班号、容量及时间地点。
 - SelectionService.enter_semester(student_id,semester_id,mode="mock",now=None) 按学期自动选必修，返回待修编号到原因的字典。正式模式仅开放期执行。请勿在查询课表时触发选课。
+- `SelectionService.pending_courses(student_id, semester_id, mode, states)` 只读计算待修原因。传入同一学生、学期和模式下 `availability_for_term` 的结果，返回以**课程编号**为键的原因字典。已有可选班但尚未选中的必修仍在待修中，选上后移除。正式模式未开放时返回空字典。
 - select_course(student_id,class_id,mode="mock",replace_id=None) 按关键字传入原教学班编号进行换班。drop_course(student_id,class_id,mode="mock") 退课。通常返回 (bool,str)，阻碍毕业或破坏同修时抛出 services.rules.GraduationError，窗口捕获并提示。原有可选冲突、先修、学分检查回调在内置规则之后执行。
-- check_minimum(student_id,semester_id,mode="formal") 按学期核对最低学分并返回结果和说明。第 1–6 学期最低 15 学分，第 7、8 学期应跳过最低学分检查。graduation(student_id) 返回 eligible、total、earned、remaining、missing。ScheduleService 提供 get_student_schedule、get_teacher_schedule 和 get_class_roster。
+- check_minimum(student_id,semester_id,mode="formal") 按学期核对最低学分并返回结果和说明。第 1–6 学期最低 15 学分，第 7、8 学期应跳过最低学分检查。ScheduleService 提供 get_student_schedule、get_teacher_schedule 和 get_class_roster。
+- `SelectionService.confirm_semester(student_id, semester_id, now=None)` 在开放期校验学分、先修和冲突，返回 `(bool, str)`。第 7、8 学期仍检查 35 学分上限。`confirmed(student_id, semester_id)` 返回确认状态。
+
+## 学期与修读记录
+
+| 接口 | 返回值 |
+|---|---|
+| `services.prerequisite_service.passed(db, student, before_term=None)` | 已通过的课程编号集合 |
+| `services.credit_service.graduation(db, student, before_term=None)` | 毕业审核字典，包含 `eligible`、`total`、`earned`、`remaining`、`missing` |
+| `SelectionService.graduation(student_id, before_term=None)` | 使用服务所连接的数据库，返回同一格式 |
+
+`before_term` 为整数或 `None`。传入 T 时只统计学期编号小于 T 的通过记录。省略参数或传入 `None` 时查询所有学期。普通先修使用 T，目标课查重和允许同修的通过记录使用 T + 1。允许同修的基础课还可由同学期、同模式的已选记录满足。
 
 ## 规则接口
 
@@ -34,19 +46,24 @@ $python = 'D:\Python_Envs\GISlanguage_task12\python.exe'
 
 ## 窗口层（前端）
 
-windows.session.Session 连接真实服务。界面测试使用独立临时 SQLite 库。示例调用如下。
+学生端调用 `windows.session.Session.selection(mode, term, *, refresh=False)`，返回已选教学班列表，并更新 `picked`、`states` 和 `pending`。窗口传入“模拟选课”或“正式选课”，服务层也支持 `mock` 和 `formal`。
+
+1. 首次进入或模式、学期、开放状态变化时，调用 `enter_semester` 尝试安排必修，再加载最新数据。
+2. 状态不变时，`refresh=True` 重新读取课程和教学班，不触发自动选课。只需查询待修原因时直接使用 `pending_courses`。
+3. `states[class_id]` 保存教学班状态和说明，`pending[course_id]` 保存课程待修原因。不要将两个编号混用。
+
+以下示例使用已登录学生的 `session`，只读取数据。
 
 ```python
-from services.admin_service import AdminService
-from services.selection_service import SelectionService
-
-admin = AdminService()
-report = admin.import_electives("data/CourseHUB_全校选修课程清单.xlsx")
-pending = SelectionService().enter_semester("20240001", 1, "mock")
+selector = session.selector
+student, term = session.student, 8
+classes = session.catalog.get_courses(semester_id=term)
+states = selector.availability_for_term(student, term, classes, "mock")
+pending = selector.pending_courses(student, term, "mock", states)
+progress = selector.graduation(student, before_term=term)  # 第一至第七学期
+audit = selector.graduation(student)                     # 包含第八学期
 ```
 
-回归时覆盖清单重复导入、课程换班、退选再登录、同修、待修、学分上限及三角色页面。
+## 联调检查
 
-SelectionService.confirm_semester(student_id,semester_id,now=None) 在开放期确认正式课表，返回 (bool,str)。第 1–6 学期须满足 15–35 学分，第 7、8 学期仅检查 35 学分上限，其他选课条件不变。confirmed(student_id,semester_id) 返回确认状态。
-
-check_minimum 在第 7、8 学期返回通过并提示“不设最低学分要求”。confirm_semester 仍校验开放时间、学分上限、先修及冲突。
+在临时库验证新教师首次开课、跨窗口刷新待修原因、筛选后保持折叠、换班失败保留原班、同学期已通过课程禁止重选、未来通过记录不能满足先修，以及第八学期学业进度与毕业审核的差异。界面控件与操作见[前端说明](../ui/README.md)。

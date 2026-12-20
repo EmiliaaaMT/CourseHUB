@@ -1,4 +1,4 @@
-# CourseHUB 数据库界面
+# CourseHUB 前端界面
 
 在 AI_workspace 运行 main.py 或 python -m windows。首次空库启动创建示例账号 admin、T001、20240001，初始密码 demo。操作会写入本地 SQLite，退出后保留。勿输入真实个人信息。
 
@@ -14,19 +14,27 @@
 - 学分统计默认显示所选学期开始前已通过的课程。勾选毕业审核可计入全部已通过课程，包括第八学期的成绩。模拟及正式选课记录均不等于已通过。
 - 普通先修要求在此前学期通过，允许同修的课程可在同学期通过或选中。同学期已经通过的课程不可重复选入。
 
-## 界面截图
+## 自主选课与刷新
+
+- `table_courses` 是两级 `QTreeWidget`。父节点显示课程名、编号、类别、学分及筛选后的班数。子节点显示教师、班号、上课时间、已选人数、容量、状态及操作。只有教学班行可打开详情。
+- 搜索支持名称、编号和教师。可按类别、星期、学分与状态组合筛选。“可选”包含可换班的教学班。重建树时按课程编号恢复折叠状态，并尽量保留滚动位置。
+- 点击“刷新”或返回“自主选课”会重读教学班。定时刷新仅在学生窗口可见、当前页为自主选课、上次读到正式选课已开放且没有模态对话框时执行。若管理员刚开放选课，手动刷新一次即可更新开放状态。
+- “已选课程”仍是 `QTableWidget`，与选课树共用 `StudentWindow.controls` 生成状态和操作按钮。树控件测试用 `topLevelItem(i).child(j)` 取得教学班，再用 `itemWidget(child, 6)` 获取操作区。
+
+## 界面截图（旧版布局参考）
 
 [登录](preview/login.png) · [自主选课](preview/student.png) · [学生课表](preview/student_schedule.png) · [学分统计](preview/student_credits.png) · [教学班](preview/teacher.png) · [授课课表](preview/teacher_schedule.png) · [用户管理](preview/admin.png) · [学期管理](preview/admin_terms.png)
 
 ## 前端维护与联调
 
 - `ui/designer` 内的四个表单可用 Qt Designer 编辑。更新后从 `AI_workspace` 运行下方命令重新生成 Python 文件。
-- `windows` 负责窗口交互，`resources/styles/coursehub.qss` 管理公共样式。图标和插画使用本地 SVG。
-- 项目组姓名来自项目 README。学号待确认后补入三个角色的侧栏和个人信息页。
+- `windows` 负责窗口交互，`resources/styles/coursehub.qss` 管理公共样式。窗口标题、校徽和校色由 `windows/common.py` 与样式表统一设置。校徽来自 `resources/images/wut_emblem.png`，背景插画为 `resources/images/valley.svg`。
+- 登录页的姓名与学号在 `windows/login_window.py` 维护。角色窗口隐藏旧侧栏团队占位控件。修改课程树结构时先编辑 `designer/student.ui`，再生成 `generated/ui_student.py`。
 
 ```powershell
+$python = 'D:\Python_Envs\GISlanguage_task12\python.exe'
 Get-ChildItem ui/designer/*.ui | ForEach-Object {
-    python -m PyQt5.uic.pyuic "ui/designer/$($_.Name)" -o "ui/generated/ui_$($_.BaseName).py"
+    & $python -m PyQt5.uic.pyuic "ui/designer/$($_.Name)" -o "ui/generated/ui_$($_.BaseName).py"
 }
-python -m unittest discover -s tests -p test_ui.py -v
+& $python -m unittest discover -s tests -p test_ui.py -v
 ```
