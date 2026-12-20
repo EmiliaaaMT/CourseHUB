@@ -1,0 +1,348 @@
+"""管理员后台管理服务：用户、课程、学期开放时间、规则参数和数据导入。"""
+from datetime import datetime
+
+from database.connection import get_connection
+from database.import_data import import_all_from_dir
+from database.init_db import DEFAULT_PLAN_ID
+from models.course import normalize_category
+from models.user import normalize_role
+from .login_service import build_user_object, hash_password
+from .selection_service import parse_datetime_text
+
+
+class AdminService:
+    """管理员常用增删改查和学期配置接口。"""
+
+    def __init__(self, db_path=None):
+        self.db_path = db_path
+
+    # ---------------- 用户管理 ----------------
+
+    def list_users(self, role=None, keyword=None):
+        """查询用户列表，支持按身份和关键词筛选。"""
+        conn = get_connection(self.db_path)
+        try:
+            sql = "SELECT * FROM users WHERE 1 = 1"
+            params = []
+            if role and role != "全部身份":
+                sql += " AND role = ?"
+                params.append(normalize_role(role))
+            if keyword and str(keyword).strip():
+                kw = "%" + str(keyword).strip() + "%"
+                sql += " AND (username LIKE ? OR name LIKE ?)"
+                params.append(kw)
+                params.append(kw)
+            sql += " ORDER BY role, username"
+            rows = conn.execute(sql, params).fetchall()
+            users = []
+            for row in rows:
+                users.append(build_user_object(conn, row))
+            return users
+        finally:
+            conn.close()
+
+    def create_user(self, username, name, role, password="demo", department="", unit_detail="", grade="", is_team_member=False):
+        """新增用户（同步写入对应身份子表）。返回 (是否成功, 提示信息)。"""
+        account = str(username or "").strip()
+        real_name = str(name or "").strip()
+        if not account or not real_name:
+            return False, "请填写账号和姓名。"
+        norm_role = normalize_role(role)
+
+        conn = get_connection(self.db_path)
+        try:
+            dup = conn.execute("SELECT 1 FROM users WHERE username = ? OR user_id = ?", (account, account)).fetchone()
+            if dup:
+                return False, "账号已存在。"
+
+            dept = department or ("教务处" if norm_role == "admin" else "资源与环境工程学院")
+            conn.execute(
+                "INSERT INTO users (user_id, username, password_hash, name, role, department) VALUES (?, ?, ?, ?, ?, ?)",
+                (account, account, hash_password(password), real_name, norm_role, dept),
+            )
+            if norm_role == "student":
+                conn.execute(
+                    "INSERT INTO students (student_id, user_id, major, class_name, grade, plan_id, is_team_member) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (account, account, "地理信息科学", unit_detail, grade, DEFAULT_PLAN_ID, 1 if is_team_member else 0),
+                )
+            elif norm_role == "teacher":
+                conn.execute(
+                    "INSERT INTO teachers (teacher_id, user_id, department, title) VALUES (?, ?, ?, ?)",
+                    (account, account, unit_detail or dept, ""),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO administrators (admin_id, user_id, department, position) VALUES (?, ?, ?, ?)",
+                    (account, account, unit_detail or dept, "教务管理员"),
+                )
+            conn.commit()
+            return True, "用户创建成功。"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def update_user(self, username, name, department=None, is_active=None, unit_detail=None):
+        """修改用户基本信息。返回 (是否成功, 提示信息)。"""
+        conn = get_connection(self.db_path)
+        try:
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (str(username).strip(),)).fetchone()
+            if not row:
+                return False, "用户不存在。"
+            new_dept = row["department"] if department is None else department
+            new_active = row["is_active"] if is_active is None else (1 if is_active else 0)
+            conn.execute(
+                "UPDATE users SET name = ?, department = ?, is_active = ?, updated_at = datetime('now', 'localtime') WHERE user_id = ?",
+                (name, new_dept, new_active, row["user_id"]),
+            )
+            if unit_detail is not None:
+                if row["role"] == "student":
+                    conn.execute("UPDATE students SET class_name = ? WHERE user_id = ?", (unit_detail, row["user_id"]))
+                elif row["role"] == "teacher":
+                    conn.execute("UPDATE teachers SET department = ? WHERE user_id = ?", (unit_detail, row["user_id"]))
+                else:
+                    conn.execute("UPDATE administrators SET department = ? WHERE user_id = ?", (unit_detail, row["user_id"]))
+            conn.commit()
+            return True, "用户信息已更新。"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def reset_password(self, username, new_password):
+        """管理员重置指定用户密码。"""
+        if not new_password or len(str(new_password)) < 4:
+            return False, "新密码长度至少需要 4 位。"
+        conn = get_connection(self.db_path)
+        try:
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = datetime('now', 'localtime') WHERE username = ?",
+                (hash_password(new_password), str(username).strip()),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return False, "用户不存在。"
+            return True, "密码已重置。"
+        finally:
+            conn.close()
+
+    def delete_user(self, username):
+        """删除用户（若该教师仍有教学班，会由外键保护并提示）。"""
+        conn = get_connection(self.db_path)
+        try:
+            row = conn.execute("SELECT user_id FROM users WHERE username = ?", (str(username).strip(),)).fetchone()
+            if not row:
+                return False, "用户不存在。"
+            conn.execute("DELETE FROM users WHERE user_id = ?", (row["user_id"],))
+            conn.commit()
+            return True, "用户已删除。"
+        except Exception:
+            conn.rollback()
+            return False, "删除失败：该用户可能仍有关联的教学班数据。"
+        finally:
+            conn.close()
+
+    # ---------------- 课程管理 ----------------
+
+    def create_course(self, course_id, course_name, category, credits, recommended_semester=1, prerequisite_ids=None, description=""):
+        """新增课程及先修关系。返回 (是否成功, 提示信息)。"""
+        cid = str(course_id or "").strip()
+        cname = str(course_name or "").strip()
+        if not cid or not cname:
+            return False, "请填写课程编号和课程名称。"
+        conn = get_connection(self.db_path)
+        try:
+            if conn.execute("SELECT 1 FROM courses WHERE course_id = ?", (cid,)).fetchone():
+                return False, "课程编号已存在。"
+            conn.execute(
+                """
+                INSERT INTO courses (course_id, course_name, category, credits, recommended_semester, description)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (cid, cname, normalize_category(category), float(credits), int(recommended_semester), description),
+            )
+            if prerequisite_ids:
+                for pre_id in prerequisite_ids:
+                    if pre_id and pre_id != cid:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO prerequisites (course_id, prerequisite_id) VALUES (?, ?)",
+                            (cid, pre_id),
+                        )
+            conn.commit()
+            return True, "课程创建成功。"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def update_course(self, course_id, course_name, category, credits, recommended_semester, prerequisite_ids=None):
+        """修改课程信息（可选同步更新先修关系）。"""
+        conn = get_connection(self.db_path)
+        try:
+            if not conn.execute("SELECT 1 FROM courses WHERE course_id = ?", (course_id,)).fetchone():
+                return False, "课程不存在。"
+            conn.execute(
+                """
+                UPDATE courses SET course_name = ?, category = ?, credits = ?, recommended_semester = ?
+                WHERE course_id = ?
+                """,
+                (course_name, normalize_category(category), float(credits), int(recommended_semester), course_id),
+            )
+            if prerequisite_ids is not None:
+                conn.execute("DELETE FROM prerequisites WHERE course_id = ?", (course_id,))
+                for pre_id in prerequisite_ids:
+                    if pre_id and pre_id != course_id:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO prerequisites (course_id, prerequisite_id) VALUES (?, ?)",
+                            (course_id, pre_id),
+                        )
+            conn.commit()
+            return True, "课程信息已更新。"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # ---------------- 学期与正式选课时间管理 ----------------
+
+    def list_semesters(self, now=None):
+        """查询 8 个学期的配置和当前状态文字。"""
+        current = now if now is not None else datetime.now()
+        conn = get_connection(self.db_path)
+        try:
+            rows = conn.execute("SELECT * FROM semesters ORDER BY semester_id").fetchall()
+            result = []
+            for row in rows:
+                start_dt = parse_datetime_text(row["start_time"])
+                end_dt = parse_datetime_text(row["end_time"])
+                if not row["is_open"]:
+                    state = "已关闭"
+                elif current < start_dt:
+                    state = "未开始"
+                elif current > end_dt:
+                    state = "已结束"
+                else:
+                    state = "开放中"
+                result.append({
+                    "semester_id": row["semester_id"],
+                    "name": row["name"],
+                    "start_time": row["start_time"],
+                    "end_time": row["end_time"],
+                    "is_open": bool(row["is_open"]),
+                    "min_credits": row["min_credits"],
+                    "max_credits": row["max_credits"],
+                    "status": state,
+                })
+            return result
+        finally:
+            conn.close()
+
+    def set_semester_window(self, semester_id, start_time, end_time):
+        """设置指定学期的正式选课起止时间（格式 YYYY-MM-DD HH:MM）。"""
+        start_dt = parse_datetime_text(start_time)
+        end_dt = parse_datetime_text(end_time)
+        if start_dt >= end_dt:
+            return False, "结束时间必须晚于开始时间。"
+        conn = get_connection(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE semesters SET start_time = ?, end_time = ? WHERE semester_id = ?",
+                (start_dt.strftime("%Y-%m-%d %H:%M"), end_dt.strftime("%Y-%m-%d %H:%M"), int(semester_id)),
+            )
+            conn.commit()
+            return True, "选课时间已保存。"
+        finally:
+            conn.close()
+
+    def open_semester(self, semester_id, start_time=None, end_time=None):
+        """开放某个学期的正式选课（同一时间只允许开放一个学期）。"""
+        sem_id = int(semester_id)
+        if start_time is not None and end_time is not None:
+            ok, msg = self.set_semester_window(sem_id, start_time, end_time)
+            if not ok:
+                return False, msg
+
+        conn = get_connection(self.db_path)
+        try:
+            conn.execute("UPDATE semesters SET is_open = 0")
+            conn.execute("UPDATE semesters SET is_open = 1 WHERE semester_id = ?", (sem_id,))
+            conn.commit()
+            return True, "已开放第 " + str(sem_id) + " 学期正式选课。"
+        finally:
+            conn.close()
+
+    def close_semester(self, semester_id=None):
+        """关闭指定学期（若不传则关闭全部学期）的正式选课。"""
+        conn = get_connection(self.db_path)
+        try:
+            if semester_id is None:
+                conn.execute("UPDATE semesters SET is_open = 0")
+            else:
+                conn.execute("UPDATE semesters SET is_open = 0 WHERE semester_id = ?", (int(semester_id),))
+            conn.commit()
+            return True, "正式选课已关闭。"
+        finally:
+            conn.close()
+
+    # ---------------- 规则与统计 ----------------
+
+    def get_rules(self):
+        """读取全部系统规则参数字典。"""
+        conn = get_connection(self.db_path)
+        try:
+            rows = conn.execute("SELECT rule_key, rule_value FROM system_rules").fetchall()
+            rules = {}
+            for row in rows:
+                rules[row["rule_key"]] = row["rule_value"]
+            return rules
+        finally:
+            conn.close()
+
+    def set_rule(self, rule_key, rule_value, description=""):
+        """更新或新增一条系统规则参数。"""
+        conn = get_connection(self.db_path)
+        try:
+            exists = conn.execute("SELECT 1 FROM system_rules WHERE rule_key = ?", (rule_key,)).fetchone()
+            if exists:
+                conn.execute(
+                    "UPDATE system_rules SET rule_value = ? WHERE rule_key = ?",
+                    (str(rule_value), rule_key),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO system_rules (rule_key, rule_value, description) VALUES (?, ?, ?)",
+                    (rule_key, str(rule_value), description),
+                )
+            conn.commit()
+            return True, "规则已保存。"
+        finally:
+            conn.close()
+
+    def get_summary_stats(self):
+        """返回管理员首页统计数字。"""
+        conn = get_connection(self.db_path)
+        try:
+            user_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+            stu_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM students").fetchone()["cnt"]
+            tea_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM teachers").fetchone()["cnt"]
+            course_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM courses").fetchone()["cnt"]
+            class_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM teaching_classes").fetchone()["cnt"]
+            formal_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM enrollments WHERE mode = 'formal' AND status = 'selected'").fetchone()["cnt"]
+            return {
+                "users": user_cnt,
+                "students": stu_cnt,
+                "teachers": tea_cnt,
+                "courses": course_cnt,
+                "teaching_classes": class_cnt,
+                "formal_enrollments": formal_cnt,
+            }
+        finally:
+            conn.close()
+
+    def import_excel_directory(self, data_dir=None, default_password="demo"):
+        """从指定目录导入全部 5 个 Excel 文件。"""
+        return import_all_from_dir(data_dir=data_dir, db_path=self.db_path, default_password=default_password)

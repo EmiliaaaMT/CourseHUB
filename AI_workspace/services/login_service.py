@@ -1,0 +1,189 @@
+"""登录验证、密码加密和用户查询服务。"""
+from datetime import datetime
+import hashlib
+import hmac
+import secrets
+
+from database.connection import get_connection
+from models.admin import Administrator
+from models.student import Student
+from models.teacher import Teacher
+
+
+def hash_password(password):
+    """使用随机盐 + SHA256 对密码进行加密，避免数据库存明文。"""
+    salt = secrets.token_hex(8)
+    digest = hashlib.sha256((salt + str(password)).encode("utf-8")).hexdigest()
+    return salt + "$" + digest
+
+
+def verify_password(password, stored_hash):
+    """检查用户输入的密码和数据库里存的哈希是否一致。"""
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    salt, old_digest = stored_hash.split("$", 1)
+    new_digest = hashlib.sha256((salt + str(password)).encode("utf-8")).hexdigest()
+    return hmac.compare_digest(new_digest, old_digest)
+
+
+def build_user_object(conn, row):
+    """根据数据库 users 表的一行记录，创建对应的 Student / Teacher / Administrator 对象。"""
+    role = row["role"]
+    user_id = row["user_id"]
+
+    if role == "student":
+        stu = conn.execute("SELECT * FROM students WHERE user_id = ?", (user_id,)).fetchone()
+        if stu:
+            return Student(
+                user_id=user_id,
+                username=row["username"],
+                name=row["name"],
+                student_id=stu["student_id"],
+                major=stu["major"],
+                class_name=stu["class_name"],
+                grade=stu["grade"],
+                department=row["department"],
+                plan_id=stu["plan_id"],
+                is_team_member=bool(stu["is_team_member"]),
+                password_hash=row["password_hash"],
+                is_active=bool(row["is_active"]),
+            )
+        return Student(user_id, row["username"], row["name"], department=row["department"], is_active=bool(row["is_active"]))
+
+    if role == "teacher":
+        tea = conn.execute("SELECT * FROM teachers WHERE user_id = ?", (user_id,)).fetchone()
+        if tea:
+            return Teacher(
+                user_id=user_id,
+                username=row["username"],
+                name=row["name"],
+                teacher_id=tea["teacher_id"],
+                department=tea["department"],
+                title=tea["title"],
+                email=tea["email"],
+                password_hash=row["password_hash"],
+                is_active=bool(row["is_active"]),
+            )
+        return Teacher(user_id, row["username"], row["name"], department=row["department"], is_active=bool(row["is_active"]))
+
+    adm = conn.execute("SELECT * FROM administrators WHERE user_id = ?", (user_id,)).fetchone()
+    if adm:
+        return Administrator(
+            user_id=user_id,
+            username=row["username"],
+            name=row["name"],
+            admin_id=adm["admin_id"],
+            department=adm["department"],
+            position=adm["position"],
+            password_hash=row["password_hash"],
+            is_active=bool(row["is_active"]),
+        )
+    return Administrator(user_id, row["username"], row["name"], department=row["department"], is_active=bool(row["is_active"]))
+
+
+class LoginService:
+    """登录与账号密码管理。"""
+
+    def __init__(self, db_path=None):
+        self.db_path = db_path
+
+    def login(self, username, password, now=None, auto_promote=True, selection_service=None):
+        """验证用户名和密码。
+
+        返回字典：
+        {
+            "success": True/False,
+            "message": "提示文字",
+            "user": User对象或None,
+            "role": "student"/"teacher"/"admin"或None,
+            "promotion": 自动转正结果字典或None
+        }
+        """
+        account = str(username or "").strip()
+        if not account or not password:
+            return {"success": False, "message": "请输入账号和密码。", "user": None, "role": None, "promotion": None}
+
+        conn = get_connection(self.db_path)
+        try:
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (account,)).fetchone()
+            if not row:
+                return {"success": False, "message": "账号或密码错误。", "user": None, "role": None, "promotion": None}
+            if not row["is_active"]:
+                return {"success": False, "message": "该账号已被停用，请联系管理员。", "user": None, "role": None, "promotion": None}
+            if not verify_password(password, row["password_hash"]):
+                return {"success": False, "message": "账号或密码错误。", "user": None, "role": None, "promotion": None}
+            user = build_user_object(conn, row)
+        finally:
+            conn.close()
+
+        # 学生登录时，如果当前有开放正式选课的学期，自动将该学期的有效预选课转为正式选课
+        promotion = None
+        if user.role == "student" and auto_promote:
+            if selection_service is None:
+                from .selection_service import SelectionService
+                selection_service = SelectionService(self.db_path)
+            current_time = now if now is not None else datetime.now()
+            promotion = selection_service.promote_mock_to_formal(user.student_id, now=current_time)
+
+        return {
+            "success": True,
+            "message": "登录成功。",
+            "user": user,
+            "role": user.role,
+            "promotion": promotion,
+        }
+
+    def change_password(self, username, old_password, new_password):
+        """修改用户密码。返回 (是否成功, 提示信息)。"""
+        if not new_password or len(str(new_password)) < 4:
+            return False, "新密码长度至少需要 4 位。"
+
+        conn = get_connection(self.db_path)
+        try:
+            row = conn.execute("SELECT user_id, password_hash FROM users WHERE username = ?", (str(username).strip(),)).fetchone()
+            if not row:
+                return False, "账号不存在。"
+            if not verify_password(old_password, row["password_hash"]):
+                return False, "原密码不正确。"
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = datetime('now', 'localtime') WHERE user_id = ?",
+                (hash_password(new_password), row["user_id"]),
+            )
+            conn.commit()
+            return True, "密码修改成功。"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def get_team_members(self):
+        """查询标记为小组成员的学生（用于主界面展示姓名和学号）。"""
+        conn = get_connection(self.db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT u.*, s.student_id, s.major, s.class_name, s.grade, s.plan_id, s.is_team_member
+                FROM students s
+                JOIN users u ON u.user_id = s.user_id
+                WHERE s.is_team_member = 1
+                ORDER BY s.student_id
+                """
+            ).fetchall()
+            members = []
+            for row in rows:
+                members.append({
+                    "student_id": row["student_id"],
+                    "name": row["name"],
+                    "major": row["major"],
+                    "class_name": row["class_name"],
+                })
+            return members
+        finally:
+            conn.close()
+
+
+def authenticate(username, password, db_path=None):
+    """便捷函数：直接调用 LoginService.login。"""
+    service = LoginService(db_path)
+    return service.login(username, password)
