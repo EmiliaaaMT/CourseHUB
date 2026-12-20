@@ -397,6 +397,8 @@ class SelectionService:
         total = credit_service.calculate_credits(self.get_enrollments(student_id, semester_id, mode))
         with closing(get_connection(self.db_path)) as db:
             minimum, _ = credit_service.term_limits(db, semester_id)
+        if minimum == 0:
+            return True, f"本学期 {total:g} 学分，不设最低学分要求"
         return total >= minimum, f"本学期 {total:g} 学分，最低 {minimum:g} 学分"
 
     def confirmed(self, student_id, semester_id):
@@ -416,7 +418,9 @@ class SelectionService:
             classes = self._load_selected_classes(db, student_id, semester_id, "formal", load_prerequisites_map(db))
             total = credit_service.calculate_credits(classes)
             minimum, maximum = credit_service.term_limits(db, semester_id)
-            if not minimum <= total <= maximum:
+            if total > maximum:
+                return False, f"本学期已选 {total:g} 学分，超过 {maximum:g} 学分上限"
+            if total < minimum:
                 return False, f"本学期已选 {total:g} 学分，须达到 {minimum:g}–{maximum:g} 学分才能确认"
             for target in classes:
                 _, reason = rules.evaluate(db, student_id, target, [t for t in classes if t != target])

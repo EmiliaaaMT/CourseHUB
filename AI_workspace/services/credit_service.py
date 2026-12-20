@@ -1,7 +1,7 @@
 """以课程编号去重，分别计算学期选课学分和已通过课程的毕业进度。"""
 from decimal import Decimal
 
-from config import CATEGORY_MIN_CREDITS, GRADUATION_MIN_CREDITS, MAX_TERM_CREDITS, MIN_TERM_CREDITS
+from config import CATEGORY_MIN_CREDITS, GRADUATION_MIN_CREDITS, MAX_TERM_CREDITS, MIN_TERM_CREDITS, NO_MINIMUM_TERMS
 from models.course import normalize_category
 
 
@@ -25,7 +25,8 @@ def term_limits(db, term):
     row = db.execute("SELECT min_credits, max_credits FROM semesters WHERE semester_id=?", (term,)).fetchone()
     if not row:
         raise ValueError("学期不存在")
-    return max(MIN_TERM_CREDITS, row[0]), min(MAX_TERM_CREDITS, row[1])
+    minimum = 0 if int(term) in NO_MINIMUM_TERMS else max(MIN_TERM_CREDITS, row[0])
+    return minimum, min(MAX_TERM_CREDITS, row[1])
 
 
 def graduation(db, student):

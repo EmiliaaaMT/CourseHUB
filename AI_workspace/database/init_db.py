@@ -3,7 +3,7 @@ import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from config import CATEGORY_MIN_CREDITS, GRADUATION_MIN_CREDITS, MIN_TERM_CREDITS, MAX_TERM_CREDITS
+from config import CATEGORY_MIN_CREDITS, GRADUATION_MIN_CREDITS, MIN_TERM_CREDITS, MAX_TERM_CREDITS, NO_MINIMUM_TERMS
 from .connection import SCHEMA_PATH, get_connection, resolve_db_path
 
 DEFAULT_PLAN_ID = "GIS_2024"
@@ -20,7 +20,7 @@ DEFAULT_SEMESTERS = [
 ]
 
 DEFAULT_RULES = [
-    ("min_credits_per_semester", str(MIN_TERM_CREDITS), "默认每学期最低学分"),
+    ("min_credits_per_semester", str(MIN_TERM_CREDITS), "第 1–6 学期默认最低学分"),
     ("max_credits_per_semester", str(MAX_TERM_CREDITS), "默认每学期最高学分"),
     ("graduation_min_credits", str(GRADUATION_MIN_CREDITS), "模拟毕业最低总学分"),
     *((f"credit_req_{k}", str(v), f"{k}最低学分") for k, v in CATEGORY_MIN_CREDITS.items()),
@@ -64,6 +64,16 @@ def _upgrade_plan(conn, rows):
             conn.execute("INSERT INTO prerequisites VALUES (?,?)", (cid, parent))
 
 
+def sync_credit_limits(conn):
+    """升级已有学期，不改变开放时间、选课状态或学分上限。"""
+    conn.executemany(
+        "UPDATE semesters SET min_credits=0 WHERE semester_id=? AND min_credits<>0",
+        [(term,) for term in NO_MINIMUM_TERMS],
+    )
+    conn.execute("""UPDATE system_rules SET description='第 1–6 学期默认最低学分'
+                    WHERE rule_key='min_credits_per_semester' AND description='默认每学期最低学分'""")
+
+
 def init_database(db_path=None, schema_path=None):
     """创建全部数据表，并补齐默认培养方案、8个学期和规则。"""
     target = resolve_db_path(db_path)
@@ -101,13 +111,14 @@ def init_database(db_path=None, schema_path=None):
         start_str = now.strftime("%Y-%m-%d %H:%M")
         end_str = (now + timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
         for semester_id, name in DEFAULT_SEMESTERS:
+            minimum = 0 if semester_id in NO_MINIMUM_TERMS else MIN_TERM_CREDITS
             conn.execute(
                 """
                 INSERT OR IGNORE INTO semesters
                     (semester_id, name, start_time, end_time, is_open, min_credits, max_credits)
                 VALUES (?, ?, ?, ?, 0, ?, ?)
                 """,
-                (semester_id, name, start_str, end_str, MIN_TERM_CREDITS, MAX_TERM_CREDITS),
+                (semester_id, name, start_str, end_str, minimum, MAX_TERM_CREDITS),
             )
 
         # 4. 插入默认规则参数（不覆盖管理员修改过的参数）
@@ -120,6 +131,7 @@ def init_database(db_path=None, schema_path=None):
                 (key, value, description),
             )
 
+        sync_credit_limits(conn)
         if conn.execute("SELECT 1 FROM seed_versions WHERE version='gis2024-v2'").fetchone():
             conn.commit()
             return target
@@ -141,7 +153,6 @@ def init_database(db_path=None, schema_path=None):
             for cid, *_, parents in rows:
                 if cid in new:
                     conn.executemany("INSERT INTO prerequisites VALUES (?,?)", [(cid,p) for p in parents])
-            conn.execute("UPDATE semesters SET min_credits=15 WHERE semester_id=8 AND min_credits=0")
         conn.execute("""INSERT OR IGNORE INTO concurrent_allowed SELECT * FROM prerequisites
             WHERE (course_id='10153113042' AND prerequisite_id='10153121060')
                OR (course_id='10104112033' AND prerequisite_id='10105111002')""")

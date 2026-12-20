@@ -23,7 +23,7 @@ $python = 'D:\Python_Envs\GISlanguage_task12\python.exe'
 - CourseService.get_all_courses() 返回课程列表，get_courses() 返回教学班。TeachingService.create_teaching_class(course_id,teacher_id,semester_id,class_number,capacity,slots) 返回成功标志、消息、班级编号。slots 为星期索引 0–6、起止节次 1–12、地点组成的元组列表。每个班独立调用。update_teaching_class 修改班号、容量及时间地点。
 - SelectionService.enter_semester(student_id,semester_id,mode="mock",now=None) 按学期自动选必修，返回待修编号到原因的字典。正式模式仅开放期执行。请勿在查询课表时触发选课。
 - select_course(student_id,class_id,mode="mock",replace_id=None) 按关键字传入原教学班编号进行换班。drop_course(student_id,class_id,mode="mock") 退课。通常返回 (bool,str)，阻碍毕业或破坏同修时抛出 services.rules.GraduationError，窗口捕获并提示。原有可选冲突、先修、学分检查回调在内置规则之后执行。
-- check_minimum(student_id,semester_id,mode="formal") 返回是否满足下限及说明。graduation(student_id) 返回 eligible、total、earned、remaining、missing。ScheduleService 提供 get_student_schedule、get_teacher_schedule 和 get_class_roster。
+- check_minimum(student_id,semester_id,mode="formal") 按学期核对最低学分并返回结果和说明。第 1–6 学期最低 15 学分，第 7、8 学期应跳过最低学分检查。graduation(student_id) 返回 eligible、total、earned、remaining、missing。ScheduleService 提供 get_student_schedule、get_teacher_schedule 和 get_class_roster。
 
 ## 规则接口
 
@@ -47,4 +47,6 @@ pending = SelectionService().enter_semester("20240001", 1, "mock")
 
 回归时覆盖清单重复导入、课程换班、退选再登录、同修、待修、学分上限及三角色页面。
 
-SelectionService.confirm_semester(student_id,semester_id,now=None) 在开放期按 15–35 学分确认正式课表，返回 (bool,str)。confirmed(student_id,semester_id) 返回确认状态。
+SelectionService.confirm_semester(student_id,semester_id,now=None) 在开放期确认正式课表，返回 (bool,str)。第 1–6 学期须满足 15–35 学分，第 7、8 学期仅检查 35 学分上限，其他选课条件不变。confirmed(student_id,semester_id) 返回确认状态。
+
+check_minimum 在第 7、8 学期返回通过并提示“不设最低学分要求”。confirm_semester 仍校验开放时间、学分上限、先修及冲突。
