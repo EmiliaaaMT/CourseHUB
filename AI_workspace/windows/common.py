@@ -1,0 +1,277 @@
+"""各角色共享的外观、表格和窗口导航。"""
+from pathlib import Path
+
+from PyQt5 import QtCore as QtC, QtGui as QtG, QtWidgets as QtW
+from PyQt5.QtCore import Qt
+from PyQt5.QtSvg import QSvgRenderer
+
+from .demo import ACCOUNTS, DAYS, TERMS
+
+ASSETS = Path(__file__).resolve().parents[1] / "resources"
+ICONS = ASSETS / "icons"
+
+
+def icon(name, color="#62728A"):
+    xml = (ICONS / f"{name}.svg").read_text(encoding="utf-8")
+    renderer = QSvgRenderer(xml.replace("#62728A", color).encode())
+    pixmap = QtG.QPixmap(64, 64)
+    pixmap.fill(Qt.transparent)
+    painter = QtG.QPainter(pixmap)
+    renderer.render(painter)
+    painter.end()
+    return QtG.QIcon(pixmap)
+
+
+class Landscape(QtC.QObject):
+    """按可用宽度绘制山景，左侧留出文字区域。"""
+
+    def __init__(self, frame, cover):
+        super().__init__(frame)
+        self.svg = QSvgRenderer(str(ASSETS / "images/valley.svg"))
+        self.cover = cover
+        frame.installEventFilter(self)
+
+    def eventFilter(self, frame, event):
+        if event.type() != QtC.QEvent.Paint:
+            return False
+        painter = QtG.QPainter(frame)
+        painter.setRenderHint(QtG.QPainter.Antialiasing)
+        w, h = frame.width(), frame.height()
+        clip = QtG.QPainterPath()
+        radius = 0 if self.cover else 15
+        clip.addRoundedRect(QtC.QRectF(frame.rect()), radius, radius)
+        painter.setClipPath(clip)
+        painter.fillRect(frame.rect(), QtG.QColor("#edf3ff"))
+        if self.cover:
+            height = max(w * 230 / 600, min(320, h * 0.46))
+            width = height * 600 / 230
+            self.svg.render(painter, QtC.QRectF(w-width, h-height, width, height))
+            fade = QtG.QLinearGradient(0, h-height, 0, h-height*0.57)
+            fade.setColorAt(0, QtG.QColor("#edf3ff"))
+            fade.setColorAt(1, QtG.QColor("#00edf3ff"))
+            painter.fillRect(frame.rect(), fade)
+        else:
+            width = min(w * 0.5, 382)
+            height = width * 230 / 600
+            self.svg.render(painter, QtC.QRectF(w-width, (h-height)/2, width, height))
+        painter.end()
+        return True
+
+
+def style(window, cover=False):
+    window.setWindowIcon(icon("brand"))
+    window.label_logo.setPixmap(icon("brand").pixmap(36, 36))
+    sheet = (ASSETS / "styles/coursehub.qss").read_text(encoding="utf-8")
+    window.setStyleSheet(sheet.replace("@icons", ICONS.as_posix()))
+    window.landscape = Landscape(window.frame_cover if cover else window.frame_summary, cover)
+    for btn in window.findChildren(QtW.QPushButton):
+        btn.setCursor(Qt.PointingHandCursor)
+
+
+def button(text, callback, kind="link"):
+    btn = QtW.QPushButton(text)
+    btn.setProperty("kind", kind)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.clicked.connect(lambda: callback())
+    return btn
+
+
+def group(*widgets):
+    box = QtW.QWidget()
+    row = QtW.QHBoxLayout(box)
+    row.setContentsMargins(4, 0, 4, 0)
+    row.setAlignment(Qt.AlignCenter)
+    for widget in widgets:
+        row.addWidget(widget)
+    return box
+
+
+def setup(table, titles, widths, height=56):
+    """宽度为 0 的列自动填充剩余空间。"""
+    table.clear()
+    table.setRowCount(0)
+    table.setColumnCount(len(titles))
+    table.setHorizontalHeaderLabels(titles)
+    table.setShowGrid(False)
+    table.verticalHeader().hide()
+    table.verticalHeader().setDefaultSectionSize(height)
+    table.setEditTriggers(QtW.QAbstractItemView.NoEditTriggers)
+    table.setSelectionMode(QtW.QAbstractItemView.NoSelection)
+    table.setVerticalScrollMode(QtW.QAbstractItemView.ScrollPerPixel)
+    head = table.horizontalHeader()
+    head.setMinimumSectionSize(46)
+    for i, width in enumerate(widths):
+        head.setSectionResizeMode(i, head.Fixed if width else head.Stretch)
+        if width:
+            table.setColumnWidth(i, width)
+
+
+def append(table, *values):
+    row = table.rowCount()
+    table.insertRow(row)
+    for col, value in enumerate(values):
+        if isinstance(value, QtW.QWidget):
+            table.setCellWidget(row, col, value)
+        else:
+            item = QtW.QTableWidgetItem(str(value))
+            item.setToolTip(str(value))
+            item.setTextAlignment(Qt.AlignCenter)
+            table.setItem(row, col, item)
+
+
+def tag(text, color="#235bd9", bg="#eaf1ff"):
+    label = QtW.QLabel(text)
+    label.setStyleSheet(f"color:{color};background:{bg};font-size:12px;"
+                        "border-radius:6px;padding:4px 8px;font-weight:bold;")
+    return group(label)
+
+
+def time_text(section):
+    return "\n".join(f"{DAYS[day]} {start}–{end} 节" for day, start, end, _ in section.slots)
+
+
+def describe(section):
+    course = section.course
+    slots = "\n".join(f"{DAYS[d]} {a}–{b} 节    {room}" for d, a, b, room in section.slots)
+    return (f"{course.name}  ·  {section.number} 班\n{course.code}   {course.category}   "
+            f"{course.credits:g} 学分\n\n教师    {section.teacher}\n{slots}\n"
+            f"已选    {section.enrolled} / {section.capacity} 人\n"
+            f"先修    {course.prerequisite or '无'}")
+
+
+class RoleWindow(QtW.QWidget):
+    logged_out = QtC.pyqtSignal()
+
+    def __init__(self, data, role, pages):
+        super().__init__()
+        self.setupUi(self)
+        self.data = data
+        self.role = role
+        self.pages = pages
+        self.account = ACCOUNTS[role]
+        self.name, self.identity, self.unit = data.users[self.account]
+        self.label_name.setText(self.name)
+        self.label_number.setText(self.account)
+        self.label_avatar.setText(self.name[0])
+        self.label_avatar.setAlignment(Qt.AlignCenter)
+        self.label_avatar.setFixedSize(36, 36)
+        self.label_badge.setAlignment(Qt.AlignCenter)
+        self.label_badge.setFixedHeight(26)
+        self.label_members.setText("<div style='line-height:155%'>" +
+                                   self.label_members.text().replace("\n", "<br>") + "</div>")
+        self.combo_semester.addItems(TERMS)
+        self.combo_semester.setCurrentIndex(2)
+        self.combo_semester.setMinimumWidth(164)
+        self.combo_semester.currentIndexChanged.connect(self.refresh)
+        self.btn_logout.setIcon(icon("logout"))
+        self.btn_logout.clicked.connect(self.close)
+        aliases = {"classes": "plan", "roster": "users", "terms": "schedule", "catalog": "plan"}
+        for key in pages:
+            btn = getattr(self, "btn_" + key)
+            normal = icon(aliases.get(key, key))
+            normal.addPixmap(icon(aliases.get(key, key), "#315eea").pixmap(40), QtG.QIcon.Normal, QtG.QIcon.On)
+            btn.setIcon(normal)
+            btn.setIconSize(QtC.QSize(20, 20))
+            btn.setText("  " + btn.text())
+            btn.clicked.connect(lambda checked, k=key: self.go(k))
+        self.btn_logout.setText("  退出登录")
+        style(self)
+        self.layout_stats.setSpacing(56)
+        self.layout_stats.setContentsMargins(28, 25, 16, 25)
+        self.setMinimumSize(970, 600)
+        available = QtW.QApplication.primaryScreen().availableGeometry()
+        self.resize(min(self.width(), available.width()-20), min(self.height(), available.height()-52))
+
+    def resizeEvent(self, event):
+        compact = self.height() < 690
+        self.label_team.setVisible(not compact)
+        self.label_members.setVisible(not compact)
+        self.frame_summary.setFixedHeight(92 if compact else 116)
+        self.layout_stats.setContentsMargins(28, 14 if compact else 25, 16, 14 if compact else 25)
+        self.layout_main.setSpacing(12 if compact else 18)
+        super().resizeEvent(event)
+
+    @property
+    def term(self):
+        return self.combo_semester.currentIndex() + 1
+
+    def go(self, key):
+        btn = getattr(self, "btn_" + key)
+        btn.setChecked(True)
+        self.label_title.setText(btn.text().strip())
+        self.stack.setCurrentWidget(getattr(self, "page_" + key))
+        self.refresh()
+
+    def refresh(self):
+        self.feedback("")
+        self.summary()
+        key = self.stack.currentWidget().objectName()[5:]
+        getattr(self, "show_" + key)()
+
+    def stats(self, *values):
+        for i, (key, value) in enumerate(values, 1):
+            getattr(self, f"label_key{i}").setText(key)
+            getattr(self, f"label_value{i}").setText(str(value))
+
+    def feedback(self, message, error=False):
+        self.label_feedback.setStyleSheet("color:#be394b" if error else "")
+        self.label_feedback.setText(message)
+        self.label_feedback.setToolTip(message)
+
+    def show_profile(self):
+        setup(self.table_profile, ["项目", "个人信息"], [160, 0])
+        for title, value in zip(["姓名", "账号", "身份", "所属单位 / 班级"],
+                                [self.name, self.account, self.identity, self.unit]):
+            append(self.table_profile, title, value)
+        append(self.table_profile, "项目开发团队", "余盛超、王梦硕、邹浩亮  ·  学号待补充")
+        self.feedback("演示数据仅在本次运行中有效。")
+
+    def timetable(self, sections):
+        table = self.table_schedule
+        table.clearSpans()
+        setup(table, DAYS, [0]*7, 38)
+        table.setRowCount(12)
+        table.setVerticalHeaderLabels([f"{i:02}" for i in range(1, 13)])
+        table.verticalHeader().show()
+        table.verticalHeader().setSectionResizeMode(QtW.QHeaderView.Stretch)
+        table.verticalHeader().setMinimumSectionSize(34)
+        table.setShowGrid(True)
+        colors = ["#e5efff", "#dcf7f1", "#fff0d6", "#eee9ff", "#ffe7ec"]
+        # 合并共用格子的上课时段，避免多门课的 span 互相覆盖。
+        blocks = []
+        periods = []
+        for i, section in enumerate(sections):
+            for day, start, end, room in section.slots:
+                periods.append((day, start, end, i, room))
+        for day, start, end, i, room in sorted(periods):
+            if blocks and blocks[-1][0] == day and blocks[-1][2] >= start:
+                blocks[-1][2] = max(blocks[-1][2], end)
+                blocks[-1][3].append(sections[i])
+            else:
+                blocks.append([day, start, end, [sections[i]], room, colors[i % len(colors)]])
+        for day, start, end, classes, room, color in blocks:
+            if end > start:
+                table.setSpan(start-1, day, end-start+1, 1)
+            title = classes[0].course.name + ("\n" + room if end > start else "")
+            if len(classes) > 1:
+                title, color = f"{len(classes)} 个时段重叠", "#ffdddd"
+            item = QtW.QTableWidgetItem()
+            item.setToolTip("\n\n".join(map(describe, classes)))
+            item.setData(Qt.UserRole, classes)
+            table.setItem(start-1, day, item)
+            tile = QtW.QLabel(title)
+            tile.setWordWrap(True)
+            tile.setAlignment(Qt.AlignCenter)
+            tile.setAttribute(Qt.WA_TransparentForMouseEvents)
+            tile.setStyleSheet(f"background:{color};color:#234272;border-radius:7px;"
+                               "margin:2px;font-size:13px;font-weight:bold;")
+            table.setCellWidget(start-1, day, tile)
+        self.feedback("点击课程查看教学班详情" if sections else "本学期暂无课程安排")
+
+    def schedule_details(self, item):
+        if item.data(Qt.UserRole):
+            QtW.QMessageBox.information(self, "教学班详情", item.toolTip())
+
+    def closeEvent(self, event):
+        self.logged_out.emit()
+        super().closeEvent(event)

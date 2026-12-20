@@ -1,0 +1,155 @@
+"""仅使用临时演示数据，不启动数据库或覆盖项目工作簿。"""
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+
+from PyQt5 import QtWidgets as QtW
+from PyQt5.QtCore import Qt
+from PyQt5.QtTest import QTest
+
+from windows.login_window import LoginWindow, WINDOWS
+from windows.demo import DemoData
+from windows.teacher_window import ClassDialog
+
+
+class UiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtW.QApplication.instance() or QtW.QApplication([])
+        cls.app.setStyle("Fusion")
+
+    def setUp(self):
+        self.data = DemoData()
+
+    def window(self, role):
+        win = WINDOWS[role](self.data)
+        win.setAttribute(Qt.WA_DontShowOnScreen)
+        win.show()
+        self.app.processEvents()
+        self.addCleanup(win.close)
+        return win
+
+    def test_login(self):
+        login = LoginWindow(self.data)
+        login.setAttribute(Qt.WA_DontShowOnScreen)
+        login.show()
+        self.addCleanup(login.close)
+        login.btn_login.click()
+        self.assertIn("填写", login.label_error.text())
+        login.fill("student")
+        login.edit_password.setText("wrong")
+        login.btn_login.click()
+        self.assertIn("有误", login.label_error.text())
+        for role, window in WINDOWS.items():
+            getattr(login, "btn_" + role).click()
+            with patch.object(window, "show") as show:
+                login.btn_login.click()
+            show.assert_called_once()
+            self.assertIsInstance(login.session, window)
+            self.assertTrue(login.isHidden())
+            login.session.btn_logout.click()
+            self.assertIsNone(login.session)
+            self.assertTrue(login.isVisible())
+
+    def test_navigation(self):
+        for role in WINDOWS:
+            win = self.window(role)
+            for page in win.pages:
+                getattr(win, "btn_" + page).click()
+                self.assertEqual(win.stack.currentWidget().objectName(), "page_" + page)
+                for i in range(8):
+                    win.combo_semester.setCurrentIndex(i)
+                    self.assertEqual(win.term, i+1)
+
+    def test_search_and_details(self):
+        win = self.window("student")
+        win.resize(970, 600)
+        self.app.processEvents()
+        self.assertEqual(win.table_courses.horizontalScrollBar().maximum(), 0)
+        win.edit_query.setText("gis")
+        self.assertEqual(win.table_courses.rowCount(), 2)
+        win.combo_day.setCurrentIndex(4)
+        self.assertEqual(win.table_courses.rowCount(), 1)
+        with patch.object(QtW.QMessageBox, "information") as info:
+            table = win.table_courses
+            QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=table.cellWidget(0, 0).geometry().center())
+            self.assertIn("C程序设计", info.call_args.args[2])
+        win.combo_category.setCurrentText("个性课程")
+        self.assertEqual(win.table_courses.rowCount(), 0)
+        win.btn_reset.click()
+        self.assertEqual(win.table_courses.rowCount(), 10)
+
+    def test_selection_and_schedule(self):
+        win = self.window("student")
+        table = win.table_courses
+        table.cellWidget(0, 6).findChild(QtW.QPushButton).click()
+        self.assertEqual(win.label_value2.text(), "11.5")
+        win.btn_selected.click()
+        self.assertEqual(win.table_selected.rowCount(), 4)
+        win.btn_preview.click()
+        self.app.processEvents()
+        calendar = win.table_schedule
+        self.assertEqual(calendar.rowSpan(0, 0), 2)
+        self.assertIsNotNone(calendar.item(2, 3))
+        with patch.object(QtW.QMessageBox, "information") as info:
+            QTest.mouseClick(calendar.viewport(), Qt.LeftButton, pos=calendar.cellWidget(0, 0).geometry().center())
+            self.assertIn("GIS程序设计", info.call_args.args[2])
+        win.btn_courses.click()
+        with patch.object(QtW.QMessageBox, "question", return_value=QtW.QMessageBox.Yes):
+            table.cellWidget(0, 6).findChild(QtW.QPushButton).click()
+        win.btn_schedule.click()
+        self.assertIsNone(calendar.item(0, 0))
+        self.assertEqual(win.label_value2.text(), "8")
+
+    def test_formal_and_roster(self):
+        admin = self.window("admin")
+        admin.btn_terms.click()
+        end = admin.date_end.dateTime()
+        admin.date_end.setDateTime(admin.date_start.dateTime())
+        admin.btn_save.click()
+        self.assertIn("晚于", admin.label_feedback.text())
+        admin.date_end.setDateTime(end)
+        admin.btn_switch.click()
+        student = self.window("student")
+        student.combo_mode.setCurrentIndex(1)
+        student.table_courses.cellWidget(0, 6).findChild(QtW.QPushButton).click()
+        teacher = self.window("teacher")
+        teacher.btn_roster.click()
+        self.assertEqual(teacher.table_roster.rowCount(), 36)
+        self.assertEqual(teacher.table_roster.item(0, 0).text(), student.account)
+        admin.btn_switch.click()
+        self.assertFalse(self.data.is_open(3))
+
+    def test_class_editor(self):
+        teacher = self.window("teacher")
+        dialog = ClassDialog(teacher, None)
+        dialog.save()
+        self.assertTrue(dialog.error.text())
+        dialog.rows[0][-1].setText("教二 102")
+        dialog.add_slot(2, 3, 4, "教二 103")
+        dialog.save()
+        self.assertEqual(dialog.result(), dialog.Accepted)
+        self.assertEqual(len(dialog.slots), 2)
+        with patch("windows.teacher_window.ClassDialog", return_value=dialog), \
+                patch.object(dialog, "exec_", return_value=dialog.Accepted):
+            teacher.btn_create.click()
+        self.assertEqual(teacher.table_classes.rowCount(), 3)
+        teacher.btn_schedule.click()
+        self.assertIn("重叠", teacher.table_schedule.cellWidget(0, 0).text())
+
+    def test_preview(self):
+        import openpyxl
+        admin = self.window("admin")
+        admin.btn_upload.click()
+        admin.preview_file(Path("data/does_not_exist.xlsx"))
+        self.assertIn("无法读取", admin.label_feedback.text())
+        buffer = BytesIO()
+        book = openpyxl.Workbook()
+        book.active.append(["课程", "学分"])
+        book.active.append(["地图学", 3])
+        book.save(buffer)
+        buffer.seek(0)
+        with patch("openpyxl.load_workbook", return_value=openpyxl.load_workbook(buffer, read_only=True)):
+            admin.preview_file(Path("test.xlsx"))
+        self.assertEqual(admin.table_upload.item(0, 0).text(), "地图学")
