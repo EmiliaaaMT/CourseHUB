@@ -15,13 +15,18 @@ def related(db, code, reverse=False, direct=False):
     return {r[0] for r in db.execute(sql,(code,))}
 
 
-def passed(db, student):
-    return {r[0] for r in db.execute("SELECT course_id FROM academic_records WHERE student_id=? AND passed=1",(student,))}
+def passed(db, student, before_term=None):
+    """指定学期时只取此前已通过课程。"""
+    return {r[0] for r in db.execute("""
+        SELECT course_id FROM academic_records WHERE student_id=? AND passed=1
+        AND (? IS NULL OR semester_id < ?)""", (student, before_term, before_term))}
 
 
 def check_prerequisites(db, student, target, selected):
-    done = passed(db, student)
-    if target.course_id in done:
+    term = target.semester_id
+    done = passed(db, student, term)
+    completed = passed(db, student, term + 1)
+    if target.course_id in completed:
         return False, "课程已修完"
     same_term = {t.course_id for t in selected if t.semester_id == target.semester_id}
     missing = []
@@ -31,7 +36,7 @@ def check_prerequisites(db, student, target, selected):
         LEFT JOIN concurrent_allowed a ON a.course_id=p.course_id AND a.prerequisite_id=p.prerequisite_id
         WHERE p.course_id=? ORDER BY p.prerequisite_id
     """, (target.course_id,)):
-        if code not in done and not (concurrent and code in same_term):
+        if code not in done and not (concurrent and (code in same_term or code in completed)):
             missing.append(name + ("（可同修）" if concurrent else ""))
     if missing:
         return False, "未满足先修课程 " + "、".join(missing)
@@ -40,7 +45,7 @@ def check_prerequisites(db, student, target, selected):
 
 def guard_drop(db, student, code, term, mode):
     """按已公布的后续开课学期计算最早可完成学期。"""
-    done = passed(db,student)
+    done = passed(db, student, term + 1)
     if code in done:
         return
     if db.execute("""SELECT 1 FROM enrollments e JOIN concurrent_allowed a USING(course_id)

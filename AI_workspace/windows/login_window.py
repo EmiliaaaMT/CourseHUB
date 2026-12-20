@@ -1,5 +1,6 @@
 """统一登录界面。演示账号不使用真实用户信息。"""
 from PyQt5 import QtWidgets as QtW
+from PyQt5.QtCore import Qt
 
 from ui.generated.ui_login import Ui_LoginWindow
 from .admin_window import AdminWindow
@@ -21,6 +22,11 @@ class LoginWindow(QtW.QWidget, Ui_LoginWindow):
         self.data = data
         self.session = None
         style(self, cover=True)
+        self.team = QtW.QLabel("项目开发团队\n余盛超    1025004021\n王梦硕    1025004046\n邹浩亮    1025004016")
+        self.team.setStyleSheet("color: #004581; font-size: 14px; background: rgba(255,255,255,220); padding: 10px; border-radius: 8px;")
+        panel = QtW.QVBoxLayout(self.frame_reserve)
+        panel.setContentsMargins(0, 0, 0, 0)
+        panel.addWidget(self.team, 0, Qt.AlignLeft | Qt.AlignTop)
         self.setMinimumSize(930, 570)
         self.edit_username.addAction(icon("profile"), QtW.QLineEdit.LeadingPosition)
         self.edit_password.addAction(icon("lock"), QtW.QLineEdit.LeadingPosition)

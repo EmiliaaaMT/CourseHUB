@@ -135,7 +135,7 @@ class SelectionService:
     def _check_external_rules(self, conn, student_id, target_class, selected_classes):
         """如果接入了扩展规则，依次执行先修、冲突、学分检查。"""
         if self.prerequisite_checker is not None:
-            passed_ids = rules.passed(conn, student_id)
+            passed_ids = rules.passed(conn, student_id, target_class.semester_id)
             ok, msg = self.prerequisite_checker(passed_ids, target_class.course)
             if not ok:
                 return False, msg
@@ -363,7 +363,14 @@ class SelectionService:
             (student,course,term,mode,mode,student,course,term)).fetchone()
 
     def enter_semester(self, student_id, semester_id, mode="mock", now=None):
-        """尝试逐门安排必修课。失败原因按课程编号返回。"""
+        """只在进入学期时尝试自动选课。"""
+        return self._required(student_id, semester_id, mode, now, None)
+
+    def pending_courses(self, student_id, semester_id, mode, states):
+        """根据当前教学班状态更新待修原因，不写入选课记录。"""
+        return self._required(student_id, semester_id, mode, None, states)
+
+    def _required(self, student_id, semester_id, mode, now, states):
         mode = normalize_mode(mode)
         if mode == "formal" and not self.is_semester_open(semester_id,now):
             return {}
@@ -373,7 +380,7 @@ class SelectionService:
                 JOIN plan_courses p USING(course_id) JOIN students s USING(plan_id)
                 WHERE s.student_id=? AND s.major='地理信息科学' AND p.is_required=1
                 AND p.recommended_semester=? ORDER BY EXISTS (SELECT 1 FROM concurrent_allowed a WHERE a.course_id=c.course_id),c.course_id""",(student_id,semester_id)).fetchall()
-            skip = rules.passed(db,student_id)
+            skip = rules.passed(db, student_id, semester_id + 1)
             skip.update(t.course_id for t in self.get_enrollments(student_id,semester_id,mode))
             for code,name in courses:
                 if code in skip:
@@ -385,6 +392,13 @@ class SelectionService:
                 classes = db.execute("""SELECT class_id FROM teaching_classes
                     WHERE course_id=? AND semester_id=? ORDER BY class_number""",(code,semester_id)).fetchall()
                 for row in classes:
+                    if states is not None:
+                        state, reason = states.get(row[0], ("数据已变化", "请刷新教学班"))
+                        if state == "可选":
+                            pending[code] = name + " 已有可选教学班"
+                            break
+                        errors.append(reason or state)
+                        continue
                     ok,msg = self.select_course(student_id,row[0],mode,now,automatic=True)
                     if ok:
                         break
@@ -430,9 +444,9 @@ class SelectionService:
                        (student_id,semester_id))
             return True,f"已确认本学期正式课程，共 {total:g} 学分"
 
-    def graduation(self, student_id):
+    def graduation(self, student_id, before_term=None):
         with closing(get_connection(self.db_path)) as db:
-            return credit_service.graduation(db, student_id)
+            return credit_service.graduation(db, student_id, before_term)
 
     def availability_for_term(self, student_id, semester_id, classes, mode="mock", now=None):
         """同一学期共用一份已选列表。提交时在写事务内重新判断。"""

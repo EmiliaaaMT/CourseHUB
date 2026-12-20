@@ -49,6 +49,18 @@ class CreditTests(unittest.TestCase):
             self.assertEqual(report["missing"], ["10201121074"])
             self.assertFalse(report["eligible"])
 
+    def test_final_term_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = init_database(Path(tmp) / "test.db")
+            admin = AdminService(path)
+            admin.create_user("s", "学生", "student")
+            admin.create_course("PC", "个性", "个性课程", 6)
+            with closing(get_connection(path)) as db, db:
+                db.execute("INSERT INTO academic_records(student_id, course_id, semester_id) VALUES ('s','PC',8)")
+            service = SelectionService(path)
+            self.assertEqual(service.graduation("s", 8)["total"], 0)
+            self.assertEqual(service.graduation("s")["total"], 6)
+
     def test_senior_minimum_and_upgrade(self):
         from services.credit_service import term_limits
 

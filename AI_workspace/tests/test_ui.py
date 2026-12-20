@@ -48,6 +48,8 @@ class UiTest(unittest.TestCase):
         login.setAttribute(Qt.WA_DontShowOnScreen)
         login.show()
         self.addCleanup(login.close)
+        self.assertTrue(login.team.isVisible())
+        self.assertIn("王梦硕", login.team.text())
         login.btn_login.click()
         self.assertIn("填写", login.label_error.text())
         login.fill("student")
@@ -75,28 +77,31 @@ class UiTest(unittest.TestCase):
                     win.combo_semester.setCurrentIndex(i)
                     self.assertEqual(win.term, i+1)
 
+    def first_action(self, tree):
+        return tree.itemWidget(tree.topLevelItem(0).child(0), 6)
+
     def test_search_and_details(self):
         win = self.window("student")
         win.resize(970, 600)
         self.app.processEvents()
         self.assertEqual(win.table_courses.horizontalScrollBar().maximum(), 0)
         win.edit_query.setText("gis")
-        self.assertEqual(win.table_courses.rowCount(), 2)
+        self.assertEqual(win.table_courses.topLevelItem(0).childCount(), 2)
         win.combo_day.setCurrentIndex(4)
-        self.assertEqual(win.table_courses.rowCount(), 1)
+        self.assertEqual(win.table_courses.topLevelItem(0).childCount(), 1)
         with patch.object(QtW.QMessageBox, "information") as info:
             table = win.table_courses
-            QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=table.cellWidget(0, 0).geometry().center())
+            QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=table.visualItemRect(table.topLevelItem(0).child(0)).center())
             self.assertIn("C程序设计", info.call_args.args[2])
         win.combo_category.setCurrentText("个性课程")
-        self.assertEqual(win.table_courses.rowCount(), 0)
+        self.assertEqual(win.table_courses.topLevelItemCount(), 0)
         win.btn_reset.click()
-        self.assertEqual(win.table_courses.rowCount(), 2)
+        self.assertEqual(win.table_courses.topLevelItem(0).childCount(), 2)
 
     def test_selection_and_schedule(self):
         win = self.window("student")
         table = win.table_courses
-        table.cellWidget(0, 6).findChild(QtW.QPushButton).click()
+        self.first_action(table).findChild(QtW.QPushButton).click()
         self.assertEqual(win.label_value2.text(), "3.5")
         win.btn_selected.click()
         self.assertEqual(win.table_selected.rowCount(), 1)
@@ -110,7 +115,7 @@ class UiTest(unittest.TestCase):
             self.assertIn("GIS程序设计", info.call_args.args[2])
         win.btn_courses.click()
         with patch.object(QtW.QMessageBox, "question", return_value=QtW.QMessageBox.Yes):
-            table.cellWidget(0, 6).findChild(QtW.QPushButton).click()
+            self.first_action(table).findChild(QtW.QPushButton).click()
         win.btn_schedule.click()
         self.assertIsNone(calendar.item(0, 0))
         self.assertEqual(win.label_value2.text(), "0")
@@ -126,13 +131,74 @@ class UiTest(unittest.TestCase):
         admin.btn_switch.click()
         student = self.window("student")
         student.combo_mode.setCurrentIndex(1)
-        student.table_courses.cellWidget(0, 6).findChild(QtW.QPushButton).click()
+        self.first_action(student.table_courses).findChild(QtW.QPushButton).click()
         teacher = self.window("teacher")
         teacher.btn_roster.click()
         self.assertEqual(teacher.table_roster.rowCount(), 1)
         self.assertEqual(teacher.table_roster.item(0, 0).text(), student.account)
         admin.btn_switch.click()
         self.assertFalse(self.data.is_open(3))
+        student.refresh_timer.timeout.emit()
+        self.assertIn("未开放", student.label_value3.text())
+
+    def test_first_class_and_pending_refresh(self):
+        student = self.window("student")
+        code = "10104111008"
+        self.assertIn("暂无教学班", student.data.pending[code])
+        self.data.admin.create_user("T999", "新教师", "teacher")
+        session = Session(self.path)
+        self.assertEqual(session.authenticate("T999", "demo"), "teacher")
+        session.term = 3
+        teacher = WINDOWS["teacher"](session)
+        self.addCleanup(teacher.close)
+        self.assertFalse(teacher.sections)
+        dialog = ClassDialog(teacher, None)
+        index = next(i for i in range(dialog.course.count()) if dialog.course.itemData(i).code == code)
+        dialog.course.setCurrentIndex(index)
+        dialog.rows[0][-1].setText("教二 103")
+        dialog.save()
+        self.assertEqual(dialog.result(), dialog.Accepted)
+        with patch("windows.teacher_window.ClassDialog", return_value=dialog), \
+                patch.object(dialog, "exec_", return_value=dialog.Accepted):
+            teacher.btn_create.click()
+        self.assertEqual([c.course_id for c in teacher.sections], [code])
+        student.btn_refresh.click()
+        self.assertIn("可选", student.data.pending[code])
+        self.assertFalse(student.picked)
+        student.edit_query.setText(code)
+        self.first_action(student.table_courses).findChild(QtW.QPushButton).click()
+        student.btn_refresh.click()
+        self.assertNotIn(code, student.data.pending)
+        self.assertEqual([c.course_id for c in student.picked], [code])
+
+    def test_tree_state_survives_search_and_reload(self):
+        student = self.window("student")
+        tree = student.table_courses
+        tree.topLevelItem(0).setExpanded(False)
+        student.edit_query.setText("不存在")
+        student.edit_query.clear()
+        student.btn_refresh.click()
+        self.assertFalse(tree.topLevelItem(0).isExpanded())
+
+    def test_completed_in_current_term(self):
+        win = self.window("student")
+        self.data.admin.set_progress(win.account, 4, ["10121121088", "GIS"])
+        section = next(c for c in win.data.classes if c.course_id == "GIS")
+        ok, reason = win.data.selector.select_course(win.account, section.class_id)
+        self.assertFalse(ok)
+        self.assertIn("已修完", reason)
+        win.btn_credits.click()
+        self.assertIn("2 /", win.label_credits.text())
+        win.full_audit.click()
+        self.assertIn("5.5 /", win.label_credits.text())
+
+    def test_later_pass_cannot_unlock_earlier_course(self):
+        win = self.window("student")
+        self.data.admin.set_progress(win.account, 5, [])
+        self.data.admin.set_progress(win.account, 5, ["10121121088"])
+        win.btn_refresh.click()
+        section = next(c for c in win.data.classes if c.course_id == "GIS")
+        self.assertIn("先修", win.data.states[section.class_id][1])
 
     def test_class_editor(self):
         teacher = self.window("teacher")

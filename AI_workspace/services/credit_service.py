@@ -29,7 +29,7 @@ def term_limits(db, term):
     return minimum, min(MAX_TERM_CREDITS, row[1])
 
 
-def graduation(db, student):
+def graduation(db, student, before_term=None):
     required = {r[0] for r in db.execute("""
         SELECT p.course_id FROM plan_courses p JOIN students s USING(plan_id)
         WHERE s.student_id=? AND p.is_required=1
@@ -39,8 +39,9 @@ def graduation(db, student):
     for code, category, credits in db.execute("""
         SELECT course_id, category, credits FROM courses c
         WHERE EXISTS (SELECT 1 FROM academic_records a WHERE a.student_id=?
-                      AND a.passed=1 AND a.course_id=c.course_id)
-    """, (student,)):
+                      AND a.passed=1 AND a.course_id=c.course_id
+                      AND (? IS NULL OR a.semester_id < ?))
+    """, (student, before_term, before_term)):
         required.discard(code)
         category = normalize_category(category)
         if category in earned:

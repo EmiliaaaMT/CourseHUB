@@ -65,15 +65,18 @@ class Session:
             self.credits = [(self.audit["earned"][cat],minimum)
                             for cat,minimum in CATEGORY_MIN_CREDITS.items()]
 
-    def selection(self, mode, term):
+    def selection(self, mode, term, *, refresh=False):
         key = mode,term,self.is_open(term)
-        if key != self.entered:
-            self.pending = self.selector.enter_semester(self.student,term,mode)
+        entering = key != self.entered
+        if entering:
+            self.selector.enter_semester(self.student,term,mode)
             self.entered = key
+        if entering or refresh:
             self.reload()
         ids = {t.class_id for t in self.selector.get_enrollments(self.student,term,mode)}
         self.picked = [t for t in self.classes if t.class_id in ids]
         self.states = self.selector.availability_for_term(self.student, term, self.classes, mode)
+        self.pending = self.selector.pending_courses(self.student, term, mode, self.states)
         return self.picked
 
     def is_open(self,term):
@@ -91,7 +94,7 @@ class Session:
                 result = self.selector.select_course(self.student,section.class_id,mode,replace_id=old)
         except GraduationError as exc:
             return False,str(exc)
-        self.entered = None
+        self.reload()
         return result
 
     def roster(self,section):

@@ -108,6 +108,8 @@ class TeacherWindow(RoleWindow, Ui_TeacherWindow):
         self.feedback("可添加多个每周授课时段。" if self.sections else "本学期暂无教学班。")
 
     def edit(self, section):
+        if section is None:
+            self.data.reload()  # 包含管理员在登录后导入的课程
         dialog = ClassDialog(self, section)
         if dialog.exec_():
             args = dialog.number.text().strip(),dialog.capacity.value(),dialog.slots
