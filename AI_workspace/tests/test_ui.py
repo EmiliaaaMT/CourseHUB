@@ -1,4 +1,4 @@
-"""仅使用临时演示数据，不启动数据库或覆盖项目工作簿。"""
+"""各角色通过独立会话共享临时数据库。"""
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -9,7 +9,9 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 
 from windows.login_window import LoginWindow, WINDOWS
-from windows.demo import DemoData
+from tempfile import TemporaryDirectory
+from windows.session import Session
+from windows.constants import ACCOUNTS
 from windows.teacher_window import ClassDialog
 
 
@@ -20,10 +22,21 @@ class UiTest(unittest.TestCase):
         cls.app.setStyle("Fusion")
 
     def setUp(self):
-        self.data = DemoData()
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)/"ui.db"
+        self.data = Session(self.path)
+        self.data.admin.set_progress("20240001",3,["10121121088"])
+        self.data.admin.create_course("GIS","GIS程序设计实验","专业选修",3.5,3,["10121121088"])
+        for number,slots in [("01",[(0,1,2,"101"),(3,3,4,"102")]),("02",[(1,1,2,"103")])]:
+            ok,msg,_ = self.data.teaching.create_teaching_class("GIS","T001",3,number,30,slots)
+            self.assertTrue(ok,msg)
 
     def window(self, role):
-        win = WINDOWS[role](self.data)
+        session = Session(self.path)
+        self.assertEqual(session.authenticate(ACCOUNTS[role],"demo"),role)
+        session.term = 3
+        win = WINDOWS[role](session)
         win.setAttribute(Qt.WA_DontShowOnScreen)
         win.show()
         self.app.processEvents()
@@ -78,15 +91,15 @@ class UiTest(unittest.TestCase):
         win.combo_category.setCurrentText("个性课程")
         self.assertEqual(win.table_courses.rowCount(), 0)
         win.btn_reset.click()
-        self.assertEqual(win.table_courses.rowCount(), 10)
+        self.assertEqual(win.table_courses.rowCount(), 2)
 
     def test_selection_and_schedule(self):
         win = self.window("student")
         table = win.table_courses
         table.cellWidget(0, 6).findChild(QtW.QPushButton).click()
-        self.assertEqual(win.label_value2.text(), "11.5")
+        self.assertEqual(win.label_value2.text(), "3.5")
         win.btn_selected.click()
-        self.assertEqual(win.table_selected.rowCount(), 4)
+        self.assertEqual(win.table_selected.rowCount(), 1)
         win.btn_preview.click()
         self.app.processEvents()
         calendar = win.table_schedule
@@ -100,7 +113,7 @@ class UiTest(unittest.TestCase):
             table.cellWidget(0, 6).findChild(QtW.QPushButton).click()
         win.btn_schedule.click()
         self.assertIsNone(calendar.item(0, 0))
-        self.assertEqual(win.label_value2.text(), "8")
+        self.assertEqual(win.label_value2.text(), "0")
 
     def test_formal_and_roster(self):
         admin = self.window("admin")
@@ -116,7 +129,7 @@ class UiTest(unittest.TestCase):
         student.table_courses.cellWidget(0, 6).findChild(QtW.QPushButton).click()
         teacher = self.window("teacher")
         teacher.btn_roster.click()
-        self.assertEqual(teacher.table_roster.rowCount(), 36)
+        self.assertEqual(teacher.table_roster.rowCount(), 1)
         self.assertEqual(teacher.table_roster.item(0, 0).text(), student.account)
         admin.btn_switch.click()
         self.assertFalse(self.data.is_open(3))
@@ -126,6 +139,7 @@ class UiTest(unittest.TestCase):
         dialog = ClassDialog(teacher, None)
         dialog.save()
         self.assertTrue(dialog.error.text())
+        dialog.rows[0][1].setCurrentIndex(4)
         dialog.rows[0][-1].setText("教二 102")
         dialog.add_slot(2, 3, 4, "教二 103")
         dialog.save()
@@ -136,7 +150,7 @@ class UiTest(unittest.TestCase):
             teacher.btn_create.click()
         self.assertEqual(teacher.table_classes.rowCount(), 3)
         teacher.btn_schedule.click()
-        self.assertIn("重叠", teacher.table_schedule.cellWidget(0, 0).text())
+        self.assertEqual(teacher.table_schedule.rowSpan(0, 4),2)
 
     def test_preview(self):
         import openpyxl

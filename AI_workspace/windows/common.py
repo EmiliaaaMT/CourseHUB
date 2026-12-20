@@ -5,7 +5,7 @@ from PyQt5 import QtCore as QtC, QtGui as QtG, QtWidgets as QtW
 from PyQt5.QtCore import Qt
 from PyQt5.QtSvg import QSvgRenderer
 
-from .demo import ACCOUNTS, DAYS, TERMS
+from .constants import DAYS, TERMS
 
 ASSETS = Path(__file__).resolve().parents[1] / "resources"
 ICONS = ASSETS / "icons"
@@ -146,9 +146,10 @@ class RoleWindow(QtW.QWidget):
         super().__init__()
         self.setupUi(self)
         self.data = data
+        self.label_badge.setText("本地数据库")
         self.role = role
         self.pages = pages
-        self.account = ACCOUNTS[role]
+        self.account = data.account
         self.name, self.identity, self.unit = data.users[self.account]
         self.label_name.setText(self.name)
         self.label_number.setText(self.account)
@@ -160,7 +161,7 @@ class RoleWindow(QtW.QWidget):
         self.label_members.setText("<div style='line-height:155%'>" +
                                    self.label_members.text().replace("\n", "<br>") + "</div>")
         self.combo_semester.addItems(TERMS)
-        self.combo_semester.setCurrentIndex(2)
+        self.combo_semester.setCurrentIndex(data.term-1)
         self.combo_semester.setMinimumWidth(164)
         self.combo_semester.currentIndexChanged.connect(self.refresh)
         self.btn_logout.setIcon(icon("logout"))
@@ -224,7 +225,7 @@ class RoleWindow(QtW.QWidget):
                                 [self.name, self.account, self.identity, self.unit]):
             append(self.table_profile, title, value)
         append(self.table_profile, "项目开发团队", "余盛超、王梦硕、邹浩亮  ·  学号待补充")
-        self.feedback("演示数据仅在本次运行中有效。")
+        self.feedback("请核对个人资料。")
 
     def timetable(self, sections):
         table = self.table_schedule

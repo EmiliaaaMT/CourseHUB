@@ -4,7 +4,7 @@ from PyQt5 import QtWidgets as QtW
 from ui.generated.ui_login import Ui_LoginWindow
 from .admin_window import AdminWindow
 from .common import icon, style
-from .demo import ACCOUNTS, DemoData
+from .constants import ACCOUNTS
 from .student_window import StudentWindow
 from .teacher_window import TeacherWindow
 
@@ -15,7 +15,10 @@ class LoginWindow(QtW.QWidget, Ui_LoginWindow):
     def __init__(self, data=None):
         super().__init__()
         self.setupUi(self)
-        self.data = data if data is not None else DemoData()
+        if data is None:
+            from .session import Session
+            data = Session()
+        self.data = data
         self.session = None
         style(self, cover=True)
         self.setMinimumSize(930, 570)
@@ -48,9 +51,9 @@ class LoginWindow(QtW.QWidget, Ui_LoginWindow):
         if not account or not password:
             self.label_error.setText("请填写账号和密码。")
             return
-        role = next((r for r, code in ACCOUNTS.items() if code == account), None)
-        if not role or password != "demo":
-            self.label_error.setText("账号或密码有误，请使用下方演示账号。")
+        role = self.data.authenticate(account, password)
+        if not role:
+            self.label_error.setText("账号或密码有误。")
             return
         self.session = WINDOWS[role](self.data)
         self.session.logged_out.connect(self.back)

@@ -67,7 +67,7 @@ class TeachingClass:
             self.schedule_slots = list(schedule_slots)
         self.course = course
 
-        # 兼容前端 demo.py 字段名
+        # 兼容窗口 字段名
         self.number = self.class_number
         self.teacher = self.teacher_name or self.teacher_id
         self.term = self.semester_id

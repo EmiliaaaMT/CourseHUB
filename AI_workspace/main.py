@@ -1,1 +1,4 @@
-#程序启动入口
+import runpy
+
+if __name__ == "__main__":
+    runpy.run_module("windows", run_name="__main__")

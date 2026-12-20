@@ -2,7 +2,9 @@
 from datetime import datetime
 
 from database.connection import get_connection
-from database.import_data import import_all_from_dir
+from database.import_data import import_electives, PUBLIC
+from contextlib import closing
+from .rules import related, REQUIRED
 from database.init_db import DEFAULT_PLAN_ID
 from models.course import normalize_category
 from models.user import normalize_role
@@ -163,6 +165,8 @@ class AdminService:
                 """,
                 (cid, cname, normalize_category(category), float(credits), int(recommended_semester), description),
             )
+            if not self._plan(conn,cid,category,recommended_semester,prerequisite_ids):
+                return False, "先修关系不能形成循环"
             if prerequisite_ids:
                 for pre_id in prerequisite_ids:
                     if pre_id and pre_id != cid:
@@ -191,8 +195,11 @@ class AdminService:
                 """,
                 (course_name, normalize_category(category), float(credits), int(recommended_semester), course_id),
             )
+            if not self._plan(conn,course_id,category,recommended_semester,prerequisite_ids):
+                return False, "先修关系不能形成循环"
             if prerequisite_ids is not None:
-                conn.execute("DELETE FROM prerequisites WHERE course_id = ?", (course_id,))
+                for old in related(conn,course_id,direct=True) - set(prerequisite_ids):
+                    conn.execute("DELETE FROM prerequisites WHERE course_id=? AND prerequisite_id=?",(course_id,old))
                 for pre_id in prerequisite_ids:
                     if pre_id and pre_id != course_id:
                         conn.execute(
@@ -343,6 +350,41 @@ class AdminService:
         finally:
             conn.close()
 
-    def import_excel_directory(self, data_dir=None, default_password="demo"):
-        """从指定目录导入全部 5 个 Excel 文件。"""
-        return import_all_from_dir(data_dir=data_dir, db_path=self.db_path, default_password=default_password)
+    def import_electives(self, path):
+        return import_electives(path,self.db_path)
+
+    def get_progress(self, student):
+        from .prerequisite_service import passed
+        with closing(get_connection(self.db_path)) as db:
+            row = db.execute("SELECT current_term FROM student_terms WHERE student_id=?", (student,)).fetchone()
+            return row[0] if row else 1, passed(db, student)
+
+    def set_progress(self, student, term, completed):
+        if term not in range(1,9):
+            raise ValueError("学期须为 1–8")
+        with closing(get_connection(self.db_path)) as db, db:
+            db.execute("INSERT INTO student_terms VALUES (?,?) ON CONFLICT(student_id) DO UPDATE SET current_term=excluded.current_term",(student,term))
+            old = {r[0] for r in db.execute("SELECT course_id FROM academic_records WHERE student_id=? AND passed=1",(student,))}
+            completed = set(completed)
+            for cid in old - completed:
+                db.execute("UPDATE academic_records SET passed=0 WHERE student_id=? AND course_id=?", (student,cid))
+            for cid in completed - old:
+                db.execute("""INSERT INTO academic_records(student_id,course_id,semester_id) VALUES (?,?,?)
+                    ON CONFLICT(student_id,course_id,semester_id) DO UPDATE SET passed=1""",(student,cid,max(1,term-1)))
+
+    def relations(self, code, reverse=False, direct=False):
+        with closing(get_connection(self.db_path)) as db:
+            return related(db,code,reverse,direct)
+
+    @staticmethod
+    def _plan(db, code, cat, term, parents):
+        if parents is not None and ({code}|related(db,code,True)) & set(parents):
+            return False
+        if normalize_category(cat) in PUBLIC:
+            db.execute("DELETE FROM plan_courses WHERE course_id=? AND plan_id=?", (code,DEFAULT_PLAN_ID))
+        else:
+            db.execute("""INSERT INTO plan_courses(plan_id,course_id,recommended_semester,is_required)
+                VALUES (?,?,?,?) ON CONFLICT(plan_id,course_id) DO UPDATE SET
+                recommended_semester=excluded.recommended_semester,is_required=excluded.is_required""",
+                (DEFAULT_PLAN_ID,code,term,normalize_category(cat) in REQUIRED))
+        return True

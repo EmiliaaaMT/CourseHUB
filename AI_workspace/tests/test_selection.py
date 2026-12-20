@@ -37,6 +37,10 @@ class TestBackendServices(unittest.TestCase):
         self.admin.create_course("C002", "GIS程序设计语言", "专业必修", 3.5, 3, prerequisite_ids=["C001"])
         self.admin.create_course("C003", "空间分析A", "专业必修", 3.0, 4)
 
+        for sid in ("20240001","20240002","20240003"):
+            self.admin.set_progress(sid,3,["C001"])
+
+        self.teaching.create_teaching_class("C002","T001",5,"01",40,[(0,1,2,"A")])
         # 创建两个教学班（其中 C002-01 容量仅 1 人，用于测试自动转正忽略容量）
         ok, _, self.cls_s3_01 = self.teaching.create_teaching_class(
             "C002", "T001", 3, "01", 1, [(0, 1, 2, "教一201"), (3, 3, 4, "教一201")]

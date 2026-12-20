@@ -1,4 +1,4 @@
-"""独立启动 UI 演示。在 AI_workspace 下运行 python -m windows。"""
+"""启动数据库版。在 AI_workspace 下运行 python -m windows。"""
 import sys
 
 from PyQt5.QtCore import Qt

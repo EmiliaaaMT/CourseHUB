@@ -1,18 +1,12 @@
-"""选课、退课与预选自动转正服务。
-
-说明：
-- 本模块只负责数据库读写与基础状态检查（开放时间、重复选课、容量）；
-- 冲突检测、先修课程检测、学分上下限检测由项目负责人（余）在独立模块中实现，
-  可以通过可选参数传入 SelectionService，避免两边重复写两套业务规则。
-"""
+"""模拟及正式选课、必修安排、退选与自动转正。内置规则通过后再调用扩展校验。"""
 from datetime import datetime
 import sqlite3
+from contextlib import closing
+from . import rules, credit_service
 
 from database.connection import get_connection
 from models.teaching_class import TeachingClass
 from .course_service import build_course, count_formal_enrolled, load_prerequisites_map, load_slots_for_class
-
-TIME_FORMAT = "%Y-%m-%d %H:%M"
 
 
 def normalize_mode(mode):
@@ -41,7 +35,7 @@ class SelectionService:
 
     def __init__(self, db_path=None, conflict_checker=None, prerequisite_checker=None, credit_checker=None):
         """
-        可选规则检查回调函数（留给余的模块接入）：
+        可选规则检查回调函数：
         - conflict_checker(selected_classes, new_class) -> (has_conflict, message)
         - prerequisite_checker(passed_course_ids, target_course) -> (ok, message)
         - credit_checker(selected_courses, new_course) -> (ok, message)
@@ -138,20 +132,10 @@ class SelectionService:
                 classes.append(tc)
         return classes
 
-    def _load_passed_course_ids(self, conn, student_id):
-        rows = conn.execute(
-            "SELECT course_id FROM academic_records WHERE student_id = ? AND passed = 1",
-            (student_id,),
-        ).fetchall()
-        passed = set()
-        for row in rows:
-            passed.add(row["course_id"])
-        return passed
-
     def _check_external_rules(self, conn, student_id, target_class, selected_classes):
-        """如果接入了余的规则模块，依次执行先修、冲突、学分检查。"""
+        """如果接入了扩展规则，依次执行先修、冲突、学分检查。"""
         if self.prerequisite_checker is not None:
-            passed_ids = self._load_passed_course_ids(conn, student_id)
+            passed_ids = rules.passed(conn, student_id)
             ok, msg = self.prerequisite_checker(passed_ids, target_class.course)
             if not ok:
                 return False, msg
@@ -171,7 +155,7 @@ class SelectionService:
 
         return True, ""
 
-    def select_course(self, student_id, class_id, mode="mock", now=None, ignore_capacity=False):
+    def select_course(self, student_id, class_id, mode="mock", now=None, ignore_capacity=False, *, replace_id=None, automatic=False):
         """学生选择教学班。返回 (是否成功, 提示信息)。"""
         norm_mode = normalize_mode(mode)
         current = now if now is not None else datetime.now()
@@ -203,6 +187,14 @@ class SelectionService:
 
             # 检查是否已经选过同一个教学班，或同一门课程的其他班
             selected = self._load_selected_classes(conn, student_id, target.semester_id, norm_mode, prereq_map)
+            if automatic and self._declined(conn, student_id, target.course_id, target.term, norm_mode):
+                conn.rollback()
+                return False, "已主动退选"
+            if replace_id:
+                if not any(t.class_id == replace_id and t.course_id == target.course_id for t in selected):
+                    conn.rollback()
+                    return False, "原教学班不存在"
+                selected = [t for t in selected if t.class_id != replace_id]
             for tc in selected:
                 if tc.class_id == target.class_id:
                     conn.rollback()
@@ -217,7 +209,15 @@ class SelectionService:
                     conn.rollback()
                     return False, "该教学班人数已满。"
 
-            # 调用余的规则校验（如果已接入）
+            _, reason = rules.evaluate(conn, student_id, target, selected)
+            if reason:
+                conn.rollback()
+                return False, reason
+            if replace_id:
+                conn.execute("""UPDATE enrollments SET status='dropped'
+                    WHERE student_id=? AND class_id=? AND mode=? AND status='selected'""",
+                    (student_id,replace_id,norm_mode))
+            # 调用额外规则
             ok, msg = self._check_external_rules(conn, student_id, target, selected)
             if not ok:
                 conn.rollback()
@@ -253,7 +253,7 @@ class SelectionService:
             conn.execute("BEGIN IMMEDIATE;")
             row = conn.execute(
                 """
-                SELECT enrollment_id, semester_id FROM enrollments
+                SELECT enrollment_id, semester_id, course_id FROM enrollments
                 WHERE student_id = ? AND class_id = ? AND mode = ? AND status = 'selected'
                 """,
                 (student_id, class_id, norm_mode),
@@ -276,6 +276,7 @@ class SelectionService:
                     conn.rollback()
                     return False, "当前不在正式退课时间范围内。"
 
+            rules.guard_drop(conn,student_id,row["course_id"],row["semester_id"],norm_mode)
             conn.execute(
                 """
                 UPDATE enrollments
@@ -336,13 +337,15 @@ class SelectionService:
 
         for sem_id in open_semesters:
             mock_classes = self.get_enrollments(student_id, semester_id=sem_id, mode="mock")
-            for tc in mock_classes:
+            with closing(get_connection(self.db_path)) as db:
+                dependent = {r[0] for r in db.execute("SELECT course_id FROM concurrent_allowed")}
+            for tc in sorted(mock_classes,key=lambda t:t.course_id in dependent):
                 ok, msg = self.select_course(
                     student_id=student_id,
                     class_id=tc.class_id,
                     mode="formal",
                     now=current,
-                    ignore_capacity=True,
+                    ignore_capacity=True, automatic=True,
                 )
                 if ok:
                     summary["promoted"].append(tc.class_id)
@@ -350,20 +353,111 @@ class SelectionService:
                     summary["skipped"].append({"class_id": tc.class_id, "reason": msg})
         return summary
 
+    @staticmethod
+    def _declined(conn, student, course, term, mode):
+        return conn.execute("""SELECT 1 FROM enrollments WHERE student_id=? AND course_id=?
+            AND semester_id=? AND (mode=? OR ?='formal') AND status='dropped'
+            AND NOT EXISTS (SELECT 1 FROM enrollments active WHERE active.student_id=?
+            AND active.course_id=? AND active.semester_id=? AND active.mode=enrollments.mode
+            AND active.status='selected') LIMIT 1""",
+            (student,course,term,mode,mode,student,course,term)).fetchone()
+
+    def enter_semester(self, student_id, semester_id, mode="mock", now=None):
+        """尝试逐门安排必修课。失败原因按课程编号返回。"""
+        mode = normalize_mode(mode)
+        if mode == "formal" and not self.is_semester_open(semester_id,now):
+            return {}
+        pending = {}
+        with closing(get_connection(self.db_path)) as db:
+            courses = db.execute("""SELECT c.course_id,c.course_name FROM courses c
+                JOIN plan_courses p USING(course_id) JOIN students s USING(plan_id)
+                WHERE s.student_id=? AND s.major='地理信息科学' AND p.is_required=1
+                AND p.recommended_semester=? ORDER BY EXISTS (SELECT 1 FROM concurrent_allowed a WHERE a.course_id=c.course_id),c.course_id""",(student_id,semester_id)).fetchall()
+            skip = rules.passed(db,student_id)
+            skip.update(t.course_id for t in self.get_enrollments(student_id,semester_id,mode))
+            for code,name in courses:
+                if code in skip:
+                    continue
+                if self._declined(db,student_id,code,semester_id,mode):
+                    pending[code] = name + " 已主动退选"
+                    continue
+                errors = []
+                classes = db.execute("""SELECT class_id FROM teaching_classes
+                    WHERE course_id=? AND semester_id=? ORDER BY class_number""",(code,semester_id)).fetchall()
+                for row in classes:
+                    ok,msg = self.select_course(student_id,row[0],mode,now,automatic=True)
+                    if ok:
+                        break
+                    errors.append(msg)
+                else:
+                    pending[code] = name + " " + ("；".join(dict.fromkeys(errors)) or "暂无教学班")
+        return pending
+
+    def check_minimum(self, student_id, semester_id, mode="formal"):
+        total = credit_service.calculate_credits(self.get_enrollments(student_id, semester_id, mode))
+        with closing(get_connection(self.db_path)) as db:
+            minimum, _ = credit_service.term_limits(db, semester_id)
+        return total >= minimum, f"本学期 {total:g} 学分，最低 {minimum:g} 学分"
+
+    def confirmed(self, student_id, semester_id):
+        with closing(get_connection(self.db_path)) as db:
+            return bool(db.execute("""SELECT 1 FROM semester_confirmations
+                WHERE student_id=? AND semester_id=?""",(student_id,semester_id)).fetchone())
+
+    def confirm_semester(self, student_id, semester_id, now=None):
+        """正式课表整体验收。不改变已生效的选课记录。"""
+        with closing(get_connection(self.db_path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            sem = db.execute("SELECT * FROM semesters WHERE semester_id=?", (semester_id,)).fetchone()
+            current = now or datetime.now()
+            if not sem or not sem["is_open"] or not (
+                    parse_datetime_text(sem["start_time"]) <= current <= parse_datetime_text(sem["end_time"])):
+                return False,"请在正式选课开放期间确认"
+            classes = self._load_selected_classes(db, student_id, semester_id, "formal", load_prerequisites_map(db))
+            total = credit_service.calculate_credits(classes)
+            minimum, maximum = credit_service.term_limits(db, semester_id)
+            if not minimum <= total <= maximum:
+                return False, f"本学期已选 {total:g} 学分，须达到 {minimum:g}–{maximum:g} 学分才能确认"
+            for target in classes:
+                _, reason = rules.evaluate(db, student_id, target, [t for t in classes if t != target])
+                if reason:
+                    return False, f"{target.course.name}：{reason}"
+            db.execute("INSERT OR IGNORE INTO semester_confirmations(student_id,semester_id) VALUES (?,?)",
+                       (student_id,semester_id))
+            return True,f"已确认本学期正式课程，共 {total:g} 学分"
+
+    def graduation(self, student_id):
+        with closing(get_connection(self.db_path)) as db:
+            return credit_service.graduation(db, student_id)
+
+    def availability_for_term(self, student_id, semester_id, classes, mode="mock", now=None):
+        """同一学期共用一份已选列表。提交时在写事务内重新判断。"""
+        mode = normalize_mode(mode)
+        opened = mode == "mock" or self.is_semester_open(semester_id, now)
+        selected = self.get_enrollments(student_id, semester_id, mode)
+        chosen = {t.course_id: t.class_id for t in selected}
+        result = {}
+        with closing(get_connection(self.db_path)) as db:
+            for target in classes:
+                if target.semester_id != semester_id:
+                    continue
+                if chosen.get(target.course_id) == target.class_id:
+                    status = "已选", ""
+                elif not opened:
+                    status = "未开放", "当前学期未开放正式选课"
+                elif mode == "formal" and count_formal_enrolled(db, target.class_id) >= target.capacity:
+                    status = "已满", "该教学班暂无剩余名额"
+                else:
+                    others = [t for t in selected if t.course_id != target.course_id]
+                    status = rules.evaluate(db, student_id, target, others)
+                    if not status[1] and target.course_id in chosen:
+                        status = "已选其他班", "可直接换班，失败时保留原班"
+                result[target.class_id] = status
+        return result
+
     def get_class_availability(self, student_id, teaching_class, mode="mock", now=None):
-        """返回某个教学班对该学生的选课状态文字（可选/已选/已选其他班/已满/未开放）。"""
-        norm_mode = normalize_mode(mode)
-        selected = self.get_enrollments(student_id, semester_id=teaching_class.semester_id, mode=norm_mode)
-        for tc in selected:
-            if tc.class_id == teaching_class.class_id:
-                return "已选"
-            if tc.course_id == teaching_class.course_id:
-                return "已选其他班"
-        if norm_mode == "formal" and not self.is_semester_open(teaching_class.semester_id, now=now):
-            return "未开放"
-        if norm_mode == "formal" and teaching_class.enrolled_count >= teaching_class.capacity:
-            return "已满"
-        return "可选"
+        states = self.availability_for_term(student_id, teaching_class.semester_id, [teaching_class], mode, now)
+        return states[teaching_class.class_id][0]
 
 
 def select_course(student_id, class_id, mode="mock", db_path=None):

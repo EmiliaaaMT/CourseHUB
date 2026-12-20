@@ -6,7 +6,9 @@ from PyQt5.QtCore import Qt
 
 from ui.generated.ui_student import Ui_StudentWindow
 from .common import RoleWindow, append, button, describe, group, icon, setup, tag, time_text
-from .demo import CATEGORIES, DAYS, PROGRESS, TERMS
+from .constants import CATEGORIES, DAYS, TERMS
+from services.credit_service import calculate_credits
+from config import GRADUATION_MIN_CREDITS
 
 COLORS = [
     ("code", "#3566d8", "#eaf0ff"), ("globe", "#098673", "#dbf6ef"),
@@ -62,7 +64,27 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         self.table_schedule.itemClicked.connect(self.schedule_details)
         for table in (self.table_courses, self.table_selected):
             table.cellClicked.connect(self.details)
+        self.credit_filter = QtW.QComboBox()
+        self.credit_filter.addItems(["全部学分"]+[f"{v:g}" for v in sorted({c.credits for c in data.courses})])
+        self.layout_filters.insertWidget(3,self.credit_filter)
+        self.credit_filter.currentIndexChanged.connect(self.show_courses)
+        self.confirm_button = button("核对学分",self.confirm_credits)
+        self.layout_picked.addWidget(self.confirm_button)
+        self.pending_button = button("待修",self.show_pending)
+        self.layout_filters.addWidget(self.pending_button)
         self.go("courses")
+
+    def confirm_credits(self):
+        if self.mode=="正式选课":
+            ok,msg = self.data.selector.confirm_semester(self.data.student,self.term)
+            self.refresh()
+            self.feedback(msg,not ok)
+            return
+        ok,msg = self.data.selector.check_minimum(self.data.student,self.term,self.mode)
+        self.feedback(("学分符合要求。" if ok else "未达最低要求。")+msg,not ok)
+
+    def show_pending(self):
+        QtW.QMessageBox.information(self,"本学期待修",chr(10).join(self.data.pending.values()) or "无待修课程")
 
     def column_widths(self):
         if self.width() < 1070:
@@ -84,17 +106,25 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
 
     def summary(self):
         self.picked = self.data.selection(self.mode, self.term)
-        credits = sum(s.course.credits for s in self.picked)
+        formal = self.mode=="正式选课"
+        confirmed = formal and self.data.selector.confirmed(self.data.student,self.term)
+        self.confirm_button.setText(("已确认" if confirmed else "确认正式课表") if formal else "核对学分")
+        self.confirm_button.setEnabled(not confirmed)
+        self.pending_button.setText(f"待修 {len(self.data.pending)}")
+        credits = calculate_credits(self.picked)
         self.stats(("本学期已选", f"{len(self.picked)} 门"), ("已选学分", f"{credits:g}"),
                    ("正式选课", "开放中" if self.data.is_open(self.term) else "未开放"))
 
     def reset(self):
+        self.credit_filter.setCurrentIndex(0)
         self.edit_query.clear()
         for combo in (self.combo_category, self.combo_day, self.combo_status):
             combo.setCurrentIndex(0)
 
     def matches(self, section):
         course = section.course
+        if self.credit_filter.currentIndex() and course.credits != float(self.credit_filter.currentText()):
+            return False
         query = self.edit_query.text().strip().casefold()
         if query not in (course.name + course.code + section.teacher).casefold():
             return False
@@ -104,7 +134,7 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         if day >= 0 and all(s[0] != day for s in section.slots):
             return False
         state = self.data.availability(section, self.mode)
-        status = state if state in ("可选", "已选") else "不可选"
+        status = {"已选": "已选", "可选": "可选", "已选其他班": "可选"}.get(state, "不可选")
         return not self.combo_status.currentIndex() or status == self.combo_status.currentText()
 
     def show_courses(self):
@@ -129,7 +159,9 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
                 status = tag(state)
             else:
                 status = tag(state, "#ac5512", "#fff1df")
-            if chosen or state == "可选":
+            if state=="已选其他班":
+                action = button("换班",partial(self.change,section,False))
+            elif chosen or state == "可选":
                 action_text = "预选" if self.mode == "模拟选课" else "选课"
                 action = button("退选" if chosen else action_text, partial(self.change, section, chosen),
                                 "danger" if chosen else "primary")
@@ -153,10 +185,7 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
 
     def info(self, section):
         state = self.data.availability(section, self.mode)
-        reason = {"缺少先修": f"尚未通过《{section.course.prerequisite}》。",
-                  "已选其他班": "请先退选同一课程的其他教学班。",
-                  "未开放": "当前学期未开放正式选课，可切换到模拟选课。",
-                  "已满": "该教学班暂无剩余名额。"}.get(state, "")
+        reason = self.data.states[section.class_id][1]
         QtW.QMessageBox.information(self, "课程详情",
                                    describe(section) + f"\n\n选课状态    {state}\n{reason}")
 
@@ -178,20 +207,25 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         setup(self.table_plan, ["课程名称", "类别", "学分", "建议学期", "先修课程"], [0, 100, 66, 110, 0])
         term = self.combo_plan.currentIndex()
         for c in sorted(self.data.courses, key=lambda c: c.term):
+            if c.category in ("通识选修","个性课程"):
+                continue
             if not term or term == c.term:
                 append(self.table_plan, c.name, c.category, f"{c.credits:g}", f"第 {c.term} 学期",
                        c.prerequisite or "无")
-        self.feedback(f"培养方案示例  ·  共 {self.table_plan.rowCount()} 门课程")
+        self.feedback(f"专业培养方案  ·  共 {self.table_plan.rowCount()} 门课程")
 
     def show_credits(self):
         setup(self.table_credits, ["类别", "已获得", "要求", "剩余", "进度", "完成度"],
               [126, 90, 90, 90, 0, 95], 51)
-        for category, (earned, target) in zip(CATEGORIES, PROGRESS):
+        for category, (earned, target) in zip(CATEGORIES, self.data.credits):
             bar = QtW.QProgressBar()
             bar.setFixedHeight(10)
             bar.setTextVisible(False)
-            bar.setValue(round(100 * earned / target))
-            append(self.table_credits, category, earned, target, target-earned, group(bar),
+            bar.setValue(min(100,round(100 * earned / target)))
+            append(self.table_credits, category, earned, target, max(0,target-earned), group(bar),
                    f"{earned / target:.1%}")
-        self.label_credits.setText("学业进度    79.5 / 143 学分")
-        self.feedback("已获得学分为示例修读记录，不计入本次预选。")
+        total = self.data.audit["total"]
+        self.label_credits.setText(f"学业进度    {total:g} / {GRADUATION_MIN_CREDITS:g} 学分")
+        result = self.data.audit
+        self.feedback("已满足毕业要求" if result["eligible"] else
+                      f"尚未达到毕业要求，未通过必修课 {len(result['missing'])} 门。仅统计已通过课程。")

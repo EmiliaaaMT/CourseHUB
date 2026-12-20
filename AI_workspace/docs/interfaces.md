@@ -1,80 +1,50 @@
-# 后端使用与对接说明
+# 前后端对接
 
-> 模块范围：`AI_workspace/` 下的 `models/`、`database/`、`services/`、`tests/`  
-> 负责成员：邹浩亮
-
----
-
-## 1. 环境运行与测试
-
-在 `AI_workspace/` 目录下执行：
+在 AI_workspace 下执行以下命令。界面入口是 main.py 或 python -m windows。测试使用独立临时库。
 
 ```powershell
-# 初始化 SQLite 数据库（可重复执行，不会清空已有数据）
-python -m database.init_db
-
-# 导入 data/ 目录下的 5 个 Excel 文件（空文件自动跳过）
-python -m database.import_data
-
-# 运行后端单元测试
-python -m unittest discover -s tests -p "test_database.py" -v
-python -m unittest discover -s tests -p "test_selection.py" -v
+$python = 'D:\Python_Envs\GISlanguage_task12\python.exe'
+& $python main.py
+& $python -m unittest discover -s tests
 ```
 
-运行后生成的 `database/coursehub.db` 已在 `.gitignore` 中排除，请勿提交至仓库。
+## 数据库与管理端（后端）
 
----
+- init_database(db_path=None) 返回数据库路径。可先执行 python -m database.init_db。窗口启动会自动调用。
+- AdminService.import_electives(path) 接收单个 xlsx 路径，返回 inserted、updated、failed 整数和 errors 字符串列表。失败行可与成功行共存，文件级失败时显示 errors。旧目录批量导入接口已移除。
+- 首张表按列名匹配，必填为课程编号、课程名称、课程类别、原课程归属（2024-2027级）、开课学院、学分、总学时。分类依据和原表行号可选。学分正数，学时和原行号正整数。编号按文本保存。文件内同编号首次有效行生效，其后计失败。
+- AdminService.list_users/create_user/update_user/delete_user 维护账号，set_progress(student, term, completed) 设置学号、1–8 学期及完整已修编号集合。传入空集合取消全部已修。使用学生学号而非用户名。
+- create_course/update_course 保留 prerequisite_ids 参数，更新时 None 保留，空列表清空。relations(code, reverse=False, direct=False) 返回编号集合，reverse=True 查后修，direct=True 只查一层。拒绝自环和循环。
+- set_semester_window、open_semester、close_semester 使用学期编号和本地时间，格式为 YYYY-MM-DD HH:mm。
 
-## 2. 模块职责一览
+## 选课与规则（负责人和后端）
 
-| 目录 / 文件 | 职责说明 |
-|---|---|
-| `models/` | 实体类：`User`、`Student`、`Teacher`、`Administrator`、`Course`、`ScheduleSlot`、`TeachingClass`、`Enrollment` |
-| `database/schema.sql` | 数据表结构、外键约束及防重复选课唯一索引 |
-| `database/connection.py` | SQLite 连接管理（开启外键、`busy_timeout` 与 WAL 模式，支持多实例共享访问） |
-| `database/init_db.py` | 幂等建表，初始化默认培养方案、8 个学期及基础规则参数 |
-| `database/import_data.py` | 基于 `openpyxl` 的 Excel 数据导入（兼容常见中英文表头，支持重复导入更新） |
-| `services/login_service.py` | 加盐 SHA256 密码校验、身份识别、密码修改、小组成员查询及登录自动转正触发 |
-| `services/course_service.py` | 课程、先修关系及教学班多条件查询（含实时正式已选人数统计） |
-| `services/selection_service.py` | 模拟/正式选退课、开放时间与容量校验、预选自动转正（仅转开放学期、忽略容量、幂等防重） |
-| `services/schedule_service.py` | 学生课表、教师课表、教学班名单及周课表条目生成 |
-| `services/teaching_service.py` | 教师教学班创建、修改与删除（支持多上课时段，含容量与在选人数保护） |
-| `services/admin_service.py` | 用户/课程维护、密码重置、学期选课时间配置（单学期开放）、规则管理与数据导入入口 |
+- LoginService.login(username,password) 返回 success、user、role、message、promotion。学生登录自动转正，无容量限制。重复登录不重复写入。
+- CourseService.get_all_courses() 返回课程列表，get_courses() 返回教学班。TeachingService.create_teaching_class(course_id,teacher_id,semester_id,class_number,capacity,slots) 返回成功标志、消息、班级编号。slots 为星期索引 0–6、起止节次 1–12、地点组成的元组列表。每个班独立调用。update_teaching_class 修改班号、容量及时间地点。
+- SelectionService.enter_semester(student_id,semester_id,mode="mock",now=None) 按学期自动选必修，返回待修编号到原因的字典。正式模式仅开放期执行。请勿在查询课表时触发选课。
+- select_course(student_id,class_id,mode="mock",replace_id=None) 按关键字传入原教学班编号进行换班。drop_course(student_id,class_id,mode="mock") 退课。通常返回 (bool,str)，阻碍毕业或破坏同修时抛出 services.rules.GraduationError，窗口捕获并提示。原有可选冲突、先修、学分检查回调在内置规则之后执行。
+- check_minimum(student_id,semester_id,mode="formal") 返回是否满足下限及说明。graduation(student_id) 返回 eligible、total、earned、remaining、missing。ScheduleService 提供 get_student_schedule、get_teacher_schedule 和 get_class_roster。
 
----
+## 规则接口
 
-## 3. 团队对接方式
+- services.conflict_service.check_conflict(selected_classes, new_class) 接收教学班列表和目标教学班，返回 (是否冲突, 原因)。检查同学期全部时段，包含起止节次。check_teaching_slots 检查开课和调课占用。
+- services.credit_service.calculate_credits(courses) 接受课程或带课程的教学班，按编号去重，返回学分总和。check_credits(selected_courses, new_course) 返回 (是否满足上限, 原因)。
+- services.prerequisite_service.check_prerequisites(db, student, target, selected) 以当前连接、学号、目标教学班和同模式已选教学班检查通过与同修要求。返回 (是否允许, 原因)。
+- SelectionService.availability_for_term(student_id, semester_id, classes, mode) 返回按班级编号索引的 (状态, 说明)。选课和正式确认在事务内重新检查。AdminService.get_progress(student) 返回 (当前学期, 已修编号集合)。
 
-### 3.1 数据与规则对接
+## 窗口层（前端）
 
-- **数据导入**：将课程、培养方案、学生、教师及开课计划填入 `data/` 对应 `.xlsx` 文件后，执行 `python -m database.import_data` 即可入库。重复导入按主键更新，不会产生重复记录或覆盖已有选课数据。
-- **规则接入**：`SelectionService` 已预留三个可选校验参数，规则模块完成后直接传入，无需改动选课核心流程：
-  - `conflict_checker(selected_classes, new_class)` → 返回 `(has_conflict, message)`
-  - `prerequisite_checker(passed_course_ids, target_course)` → 返回 `(ok, message)`
-  - `credit_checker(selected_courses, new_course)` → 返回 `(ok, message)`
+windows.session.Session 连接真实服务。界面测试使用独立临时 SQLite 库。示例调用如下。
 
-### 3.2 前端界面对接
+```python
+from services.admin_service import AdminService
+from services.selection_service import SelectionService
 
-联调时将 `windows/` 中对内存演示数据 `DemoData` 的调用替换为对应服务接口：
+admin = AdminService()
+report = admin.import_electives("data/CourseHUB_全校选修课程清单.xlsx")
+pending = SelectionService().enter_semester("20240001", 1, "mock")
+```
 
-| 前端模块 | 对应服务类 | 主要调用方法 |
-|---|---|---|
-| 登录页 / 小组成员 | `LoginService` | `login()`、`change_password()`、`get_team_members()` |
-| 学生选课与培养方案 | `CourseService`、`SelectionService` | `get_courses()`、`get_all_courses()`、`select_course()`、`drop_course()`、`get_class_availability()` |
-| 学生与教师课表 / 名单 | `ScheduleService` | `get_student_schedule()`、`get_teacher_schedule()`、`get_class_roster()` |
-| 教师教学班管理 | `TeachingService` | `create_teaching_class()`、`update_teaching_class()`、`delete_teaching_class()`、`get_teacher_classes()`、`get_roster()` |
-| 管理员后台 | `AdminService` | `list_users()`、`create_user()`、`update_user()`、`delete_user()`、`create_course()`、`update_course()`、`list_semesters()`、`set_semester_window()`、`open_semester()`、`close_semester()`、`import_excel_directory()` |
+回归时覆盖清单重复导入、课程换班、退选再登录、同修、待修、学分上限及三角色页面。
 
-**字段约定**：
-- 选课模式 `mode` 同时接受 `"mock"` / `"模拟选课"` 与 `"formal"` / `"正式选课"`。
-- 上课时段统一为 `(weekday, start_period, end_period, classroom)`，`weekday` 取值 `0`（周一）至 `6`（周日）。
-- 教学班名单统一返回 `[(学号, 姓名, 专业班级), ...]`。
-- 正式选课时间格式为 `YYYY-MM-DD HH:MM`。
-- `TeachingClass` 提供 `number`、`teacher`、`term`、`enrolled` 属性及 `get_slots_tuples()`；`Course` 提供 `code`、`name`、`term` 属性及 `get_prerequisite_text()`。
-
----
-
-## 4. 当前状态
-
-- 已完成：实体模型、数据库建表与导入、核心服务层及 9 项单元测试（全部通过）。
-- 待联调：`data/*.xlsx` 真实数据填充、`conflict_service.py` / `credit_service.py` / `prerequisite_service.py` 规则接入，以及 `windows/` 和 `main.py` 集成。
+SelectionService.confirm_semester(student_id,semester_id,now=None) 在开放期按 15–35 学分确认正式课表，返回 (bool,str)。confirmed(student_id,semester_id) 返回确认状态。

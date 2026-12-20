@@ -8,9 +8,10 @@ def load_prerequisites_map(conn):
     """读取全部课程的先修课程名称映射：{课程编号: [先修课名1, 先修课名2]}。"""
     rows = conn.execute(
         """
-        SELECT p.course_id, c.course_name
+        SELECT p.course_id, c.course_name, a.course_id IS NOT NULL AS concurrent
         FROM prerequisites p
         JOIN courses c ON c.course_id = p.prerequisite_id
+        LEFT JOIN concurrent_allowed a ON a.course_id=p.course_id AND a.prerequisite_id=p.prerequisite_id
         ORDER BY p.course_id, c.course_name
         """
     ).fetchall()
@@ -19,7 +20,7 @@ def load_prerequisites_map(conn):
         cid = row["course_id"]
         if cid not in result:
             result[cid] = []
-        result[cid].append(row["course_name"])
+        result[cid].append(row["course_name"] + ("（可同修）" if row["concurrent"] else ""))
     return result
 
 
@@ -152,7 +153,7 @@ class CourseService:
         finally:
             conn.close()
 
-    def get_courses(self, semester_id=None, category=None, weekday=None, keyword=None):
+    def get_courses(self, semester_id=None, category=None, weekday=None, keyword=None, credits=None):
         """查询指定学期的教学班列表（含课程信息、教师姓名、时段、正式已选人数）。"""
         conn = get_connection(self.db_path)
         try:
@@ -183,6 +184,9 @@ class CourseService:
                 params.append(like_kw)
                 params.append(like_kw)
 
+            if credits is not None:
+                sql += " AND c.credits = ?"
+                params.append(float(credits))
             sql += " ORDER BY tc.semester_id, tc.course_id, tc.class_number"
             rows = conn.execute(sql, params).fetchall()
 
