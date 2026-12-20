@@ -7,6 +7,7 @@ CourseHUB/\
 ├── requirements.txt             # Python依赖库\
 ├── README.md                    # 项目说明\
 ├── .gitignore                   # Git忽略文件\
+├── AI_workspace/                                   #此目录未在AIworkspace里面的目录说明README中说明 对于各自的AI来说，AI_workspace就是项目的根目录，所有内容在那里面修改。
 │\
 ├── ui/                          # 前端界面\
 │   ├── \_\_init\_\_.py\
@@ -67,7 +68,7 @@ CourseHUB/\
 │   ├── icons/                   # 图标\
 │   └── styles/                  # QSS界面样式\
 │\
-├── docs/                        # 项目文档\
+├── docs/                        # 项目文档（项目说明文件夹）\
 │   ├── requirements.md          # 功能需求说明\
 │   ├── database_design.md       # 数据库设计说明\
 │   ├── interfaces.md            # 模块接口说明\
