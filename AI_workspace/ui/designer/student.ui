@@ -623,7 +623,45 @@
              </layout>
             </item>
             <item>
-             <widget class="QTableWidget" name="table_courses">
+             <widget class="QTreeWidget" name="table_courses">
+              <property name="rootIsDecorated">
+               <bool>true</bool>
+              </property>
+              <column>
+               <property name="text">
+                <string>课程 / 教师</string>
+               </property>
+              </column>
+              <column>
+               <property name="text">
+                <string>编号 / 上课时间</string>
+               </property>
+              </column>
+              <column>
+               <property name="text">
+                <string>类别</string>
+               </property>
+              </column>
+              <column>
+               <property name="text">
+                <string>学分</string>
+               </property>
+              </column>
+              <column>
+               <property name="text">
+                <string>班数 / 已选·容量</string>
+               </property>
+              </column>
+              <column>
+               <property name="text">
+                <string>状态</string>
+               </property>
+              </column>
+              <column>
+               <property name="text">
+                <string>操作</string>
+               </property>
+              </column>
              </widget>
             </item>
            </layout>
@@ -803,7 +841,7 @@
               <item>
                <widget class="QLabel" name="label_plan">
                 <property name="text">
-                 <string>地理信息科学 · 2024 版</string>
+                 <string>地理信息科学2024版培养方案</string>
                 </property>
                </widget>
               </item>

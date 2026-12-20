@@ -2,7 +2,7 @@
 from functools import partial
 
 from PyQt5 import QtWidgets as QtW
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QSize
 
 from ui.generated.ui_student import Ui_StudentWindow
 from .common import RoleWindow, append, button, describe, group, icon, setup, tag, time_text
@@ -10,10 +10,11 @@ from .constants import CATEGORIES, DAYS, TERMS
 from services.credit_service import calculate_credits
 from config import GRADUATION_MIN_CREDITS
 
+# 课程分类图标配色：绀青蓝深浅 + 谷黄点缀，跟随校色。
 COLORS = [
-    ("code", "#3566d8", "#eaf0ff"), ("globe", "#098673", "#dbf6ef"),
-    ("math", "#7754ce", "#f1ebff"), ("mountain", "#bd7119", "#fff1da"),
-    ("map", "#1685a4", "#e1f6fc"), ("layers", "#c15476", "#ffe8f0"),
+    ("code", "#00489b", "#e8f0fa"), ("globe", "#1f5fa8", "#dbe9f8"),
+    ("math", "#3a72b8", "#e3eefb"), ("mountain", "#c9971a", "#fff4d6"),
+    ("map", "#2f6fbf", "#dbe9f8"), ("layers", "#00489b", "#e8f0fa"),
 ]
 
 
@@ -62,8 +63,8 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         self.btn_reset.clicked.connect(self.reset)
         self.btn_preview.clicked.connect(lambda: self.go("schedule"))
         self.table_schedule.itemClicked.connect(self.schedule_details)
-        for table in (self.table_courses, self.table_selected):
-            table.cellClicked.connect(self.details)
+        self.table_selected.cellClicked.connect(self.details)
+        self.table_courses.itemClicked.connect(self.course_details)
         self.credit_filter = QtW.QComboBox()
         self.credit_filter.addItems(["全部学分"]+[f"{v:g}" for v in sorted({c.credits for c in data.courses})])
         self.layout_filters.insertWidget(3,self.credit_filter)
@@ -91,14 +92,20 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
             return [0, 68, 52, 93, 90, 92, 70]
         return [0, 84, 59, 120, 97, 101, 90]
 
+    def tree_column_widths(self):
+        if self.width() < 1070:
+            return [0, 112, 72, 44, 82, 76, 76]
+        return [0, 150, 90, 56, 98, 92, 90]
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.edit_query.setPlaceholderText("课程名、编号或教师" if self.width() < 1010 else "搜索课程名、编号或教师")
-        for table in (self.table_courses, self.table_selected):
-            if table.columnCount():
-                for i, width in enumerate(self.column_widths()):
-                    if width:
-                        table.setColumnWidth(i, width)
+        for i, width in enumerate(self.column_widths()):
+            if width:
+                self.table_selected.setColumnWidth(i, width)
+        for i, width in enumerate(self.tree_column_widths()):
+            if width:
+                self.table_courses.setColumnWidth(i, width)
 
     @property
     def mode(self):
@@ -138,8 +145,72 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         return not self.combo_status.currentIndex() or status == self.combo_status.currentText()
 
     def show_courses(self):
-        self.list_classes(self.table_courses, [s for s in self.data.classes
-                                             if s.term == self.term and self.matches(s)])
+        sections = [s for s in self.data.classes
+                    if s.term == self.term and self.matches(s)]
+        self.list_course_tree(sections)
+
+    def list_course_tree(self, sections):
+        """自主选课：按课程分组的两级树，一级课程、二级教学班。"""
+        tree = self.table_courses
+        groups = {}
+        for section in sections:
+            groups.setdefault(section.course.code, []).append(section)
+        tree.clear()
+        header = tree.header()
+        header.setMinimumSectionSize(44)
+        for i, width in enumerate(self.tree_column_widths()):
+            if width:
+                tree.setColumnWidth(i, width)
+            header.setSectionResizeMode(i, header.Stretch if not width else header.Interactive)
+        tree.setIndentation(16)
+        self.visible_classes = sections
+        for classes in groups.values():
+            course = classes[0].course
+            parent = QtW.QTreeWidgetItem(tree)
+            parent.setText(0, course.name)
+            parent.setText(1, course.code)
+            parent.setText(2, course.category)
+            parent.setText(3, f"{course.credits:g}")
+            parent.setText(4, f"{len(classes)} 个教学班")
+            parent.setData(0, Qt.UserRole, None)
+            name, color, _ = COLORS[self.data.courses.index(course) % len(COLORS)]
+            parent.setIcon(0, icon(name, color))
+            font = parent.font(0)
+            font.setBold(True)
+            parent.setFont(0, font)
+            parent.setSizeHint(0, QSize(0, 44))
+            parent.setExpanded(True)
+            for section in classes:
+                state = self.data.availability(section, self.mode)
+                chosen = state == "已选"
+                if state == "可选":
+                    status = tag(state, "#087963", "#def6ed")
+                elif chosen:
+                    status = tag(state)
+                else:
+                    status = tag(state, "#ac5512", "#fff1df")
+                # 保留新 main 的后端特性：已选其他班走「换班」。
+                if state == "已选其他班":
+                    action = button("换班", partial(self.change, section, False))
+                elif chosen or state == "可选":
+                    action_text = "预选" if self.mode == "模拟选课" else "选课"
+                    action = button("退选" if chosen else action_text,
+                                    partial(self.change, section, chosen),
+                                    "danger" if chosen else "primary")
+                else:
+                    action = button("原因", partial(self.info, section))
+                child = QtW.QTreeWidgetItem(parent)
+                child.setText(0, f"{section.teacher}  {section.number} 班")
+                child.setText(1, time_text(section))
+                child.setText(4, f"{section.enrolled} / {section.capacity}")
+                child.setData(0, Qt.UserRole, section)
+                child.setSizeHint(0, QSize(0, max(56, len(section.slots) * 22 + 10)))
+                tree.setItemWidget(child, 5, status)
+                tree.setItemWidget(child, 6, group(action))
+        if sections:
+            self.feedback(f"共 {len(groups)} 门课程 / {len(sections)} 个教学班    ·    点击教学班查看详情和先修要求")
+        else:
+            self.feedback("未找到匹配课程，请重置筛选条件或切换学期。")
 
     def show_selected(self):
         self.list_classes(self.table_selected, self.picked)
@@ -182,6 +253,12 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
     def details(self, row, column):
         if column != 6:
             self.info(self.visible_classes[row])
+
+    def course_details(self, item, column):
+        """树形节点点击：仅教学班节点弹详情，课程节点与操作列不弹。"""
+        section = item.data(0, Qt.UserRole)
+        if section is not None and column != 6:
+            self.info(section)
 
     def info(self, section):
         state = self.data.availability(section, self.mode)

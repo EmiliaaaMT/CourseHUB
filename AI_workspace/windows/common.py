@@ -9,6 +9,7 @@ from .constants import DAYS, TERMS
 
 ASSETS = Path(__file__).resolve().parents[1] / "resources"
 ICONS = ASSETS / "icons"
+IMAGES = ASSETS / "images"
 
 
 def icon(name, color="#62728A"):
@@ -41,14 +42,14 @@ class Landscape(QtC.QObject):
         radius = 0 if self.cover else 15
         clip.addRoundedRect(QtC.QRectF(frame.rect()), radius, radius)
         painter.setClipPath(clip)
-        painter.fillRect(frame.rect(), QtG.QColor("#edf3ff"))
+        painter.fillRect(frame.rect(), QtG.QColor("#e8f0fa"))
         if self.cover:
             height = max(w * 230 / 600, min(320, h * 0.46))
             width = height * 600 / 230
             self.svg.render(painter, QtC.QRectF(w-width, h-height, width, height))
             fade = QtG.QLinearGradient(0, h-height, 0, h-height*0.57)
-            fade.setColorAt(0, QtG.QColor("#edf3ff"))
-            fade.setColorAt(1, QtG.QColor("#00edf3ff"))
+            fade.setColorAt(0, QtG.QColor("#e8f0fa"))
+            fade.setColorAt(1, QtG.QColor("#00e8f0fa"))
             painter.fillRect(frame.rect(), fade)
         else:
             width = min(w * 0.5, 382)
@@ -59,8 +60,15 @@ class Landscape(QtC.QObject):
 
 
 def style(window, cover=False):
-    window.setWindowIcon(icon("brand"))
-    window.label_logo.setPixmap(icon("brand").pixmap(36, 36))
+    # 校徽：使用真实的武汉理工大学校徽资源，不伪造正式校徽。
+    emblem = QtG.QPixmap(str(IMAGES / "wut_emblem.png"))
+    window.setWindowIcon(QtG.QIcon(emblem))
+    window.label_logo.setPixmap(emblem.scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    window.setWindowTitle("武汉理工大学学生选课管理系统")
+    window.label_brand.setText("武汉理工大学")
+    if cover:
+        window.label_headline.setText("学生选课管理系统")
+        window.label_tagline.setText("—— CourseHUB")
     sheet = (ASSETS / "styles/coursehub.qss").read_text(encoding="utf-8")
     window.setStyleSheet(sheet.replace("@icons", ICONS.as_posix()))
     window.landscape = Landscape(window.frame_cover if cover else window.frame_summary, cover)
@@ -119,7 +127,7 @@ def append(table, *values):
             table.setItem(row, col, item)
 
 
-def tag(text, color="#235bd9", bg="#eaf1ff"):
+def tag(text, color="#00489b", bg="#e8f0fa"):
     label = QtW.QLabel(text)
     label.setStyleSheet(f"color:{color};background:{bg};font-size:12px;"
                         "border-radius:6px;padding:4px 8px;font-weight:bold;")
@@ -158,8 +166,9 @@ class RoleWindow(QtW.QWidget):
         self.label_avatar.setFixedSize(36, 36)
         self.label_badge.setAlignment(Qt.AlignCenter)
         self.label_badge.setFixedHeight(26)
-        self.label_members.setText("<div style='line-height:155%'>" +
-                                   self.label_members.text().replace("\n", "<br>") + "</div>")
+        # 团队信息不在界面展示：隐藏侧边栏团队块，保留控件定义以遵守 generated 禁改。
+        self.label_team.hide()
+        self.label_members.hide()
         self.combo_semester.addItems(TERMS)
         self.combo_semester.setCurrentIndex(data.term-1)
         self.combo_semester.setMinimumWidth(164)
@@ -170,7 +179,7 @@ class RoleWindow(QtW.QWidget):
         for key in pages:
             btn = getattr(self, "btn_" + key)
             normal = icon(aliases.get(key, key))
-            normal.addPixmap(icon(aliases.get(key, key), "#315eea").pixmap(40), QtG.QIcon.Normal, QtG.QIcon.On)
+            normal.addPixmap(icon(aliases.get(key, key), "#00489b").pixmap(40), QtG.QIcon.Normal, QtG.QIcon.On)
             btn.setIcon(normal)
             btn.setIconSize(QtC.QSize(20, 20))
             btn.setText("  " + btn.text())
@@ -185,8 +194,6 @@ class RoleWindow(QtW.QWidget):
 
     def resizeEvent(self, event):
         compact = self.height() < 690
-        self.label_team.setVisible(not compact)
-        self.label_members.setVisible(not compact)
         self.frame_summary.setFixedHeight(92 if compact else 116)
         self.layout_stats.setContentsMargins(28, 14 if compact else 25, 16, 14 if compact else 25)
         self.layout_main.setSpacing(12 if compact else 18)
@@ -215,7 +222,7 @@ class RoleWindow(QtW.QWidget):
             getattr(self, f"label_value{i}").setText(str(value))
 
     def feedback(self, message, error=False):
-        self.label_feedback.setStyleSheet("color:#be394b" if error else "")
+        self.label_feedback.setStyleSheet("color:#c0392b" if error else "")
         self.label_feedback.setText(message)
         self.label_feedback.setToolTip(message)
 
@@ -224,7 +231,6 @@ class RoleWindow(QtW.QWidget):
         for title, value in zip(["姓名", "账号", "身份", "所属单位 / 班级"],
                                 [self.name, self.account, self.identity, self.unit]):
             append(self.table_profile, title, value)
-        append(self.table_profile, "项目开发团队", "余盛超、王梦硕、邹浩亮  ·  学号待补充")
         self.feedback("请核对个人资料。")
 
     def timetable(self, sections):
@@ -237,7 +243,7 @@ class RoleWindow(QtW.QWidget):
         table.verticalHeader().setSectionResizeMode(QtW.QHeaderView.Stretch)
         table.verticalHeader().setMinimumSectionSize(34)
         table.setShowGrid(True)
-        colors = ["#e5efff", "#dcf7f1", "#fff0d6", "#eee9ff", "#ffe7ec"]
+        colors = ["#e8f0fa", "#d9e7f7", "#fff4d6", "#e3ecf8", "#f0f5fc"]
         # 合并共用格子的上课时段，避免多门课的 span 互相覆盖。
         blocks = []
         periods = []
@@ -264,7 +270,7 @@ class RoleWindow(QtW.QWidget):
             tile.setWordWrap(True)
             tile.setAlignment(Qt.AlignCenter)
             tile.setAttribute(Qt.WA_TransparentForMouseEvents)
-            tile.setStyleSheet(f"background:{color};color:#234272;border-radius:7px;"
+            tile.setStyleSheet(f"background:{color};color:#00489b;border-radius:7px;"
                                "margin:2px;font-size:13px;font-weight:bold;")
             table.setCellWidget(start-1, day, tile)
         self.feedback("点击课程查看教学班详情" if sections else "本学期暂无课程安排")
