@@ -8,11 +8,11 @@ $python = 'D:\Python_Envs\GISlanguage_task12\python.exe'
 & $python -m unittest discover -s tests
 ```
 
-## 下一版文件与服务约定（待实现）
+## 文件与服务约定
 
 ### 管理员导入的工作簿
 
-`CourseHUB_八学期教学班.xlsx` 包含下列四张工作表。公共课程随班表一并提供，避免管理员再导入原始清单。以下为建议表名和字段，生成端与导入端应共用同一份定义。
+`CourseHUB_八学期教学班.xlsx` 包含下列四张工作表。公共课程随班表一并提供，避免管理员再导入原始清单。生成端和导入端共用下列表名和字段，列名定义见 `database.import_data.SHEETS`。
 
 | 工作表 | 每行内容 | 关联与校验 |
 |---|---|---|
@@ -26,7 +26,7 @@ $python = 'D:\Python_Envs\GISlanguage_task12\python.exe'
 1. 预览只读。校验工作表名、列名、编号、教师关联、开课周期、时段和容量。按[排课验收表](模拟数据生成规则.md)核对基准文件。
 2. 确认时按公共课程、教师、教学班、时段的顺序写入。遇到缺失关联或冲突，报告工作表、行号、对象编号和原因，不留下没有时段的班或未完成的关联记录。
 3. 同一文件再次导入时，相同记录跳过，缺失记录补入。与现有手工排课、账号身份或选课数据冲突时保留原记录并提示，不能用整表替换。分别汇总新增、跳过及冲突数量。
-4. 当前 `AdminService.import_electives` 只处理单张公共课程清单。完整工作簿需要单独的识别与校验流程，防止仅导入首张表就报告整份排课导入成功。
+4. `database.import_data.read_workbook(content)` 解析文件字节。`import_workbook(path, actor, tables, preview=True)` 接收数据库路径、管理员用户编号和解析结果，默认在内存快照上预检。确认时传 `preview=False`。返回按表统计的 added、skipped、conflicts 和错误列表 errors。有冲突整份回滚。旧版 `import_electives` 拒绝多表工作簿。
 
 ### 演示账号查阅表
 
@@ -34,8 +34,9 @@ $python = 'D:\Python_Envs\GISlanguage_task12\python.exe'
 
 ### 注册与管理员结算
 
-- 学生注册只接收姓名、账号、密码。服务端固定学生身份，校验账号唯一性，一并建立用户和学生记录。登录复用当前身份验证流程。
-- 现有学生选课和确认接口继续限制在开放期。管理员结算、关窗后手动加课需单独校验管理员身份，按指定学生与原学期复用业务校验，不放宽学生端权限。
+- `Session.register(name, account, password)` 返回成功标志和提示。服务端固定学生身份，校验账号唯一性，一并建立用户和学生记录。登录复用当前身份验证流程。
+- 管理员登录后通过 `session.semesters` 调用 `services.admin_service.SemesterService`。`advance(term)` 关闭该期并逐人结算，`roster(term)` 查名单，`add_class(student, term, class_id)` 为待处理学生加课，`settle(student, term)` 重试一人，`reset()` 重置本届演示。学生参数为学号。
+- 学生选课和确认接口继续限制在开放期。管理员结算、关窗后手动加课需单独校验管理员身份，按指定学生与原学期复用业务校验，不放宽学生端权限。
 - 批量结算返回每位学生的处理结果、学分和原因。管理员处理不足学分的学生时只重试该生原学期的记录。验收时检查重复点击、部分成功和新学期已开放三种情况。
 
 ## 数据库与管理端（现有接口）
@@ -95,5 +96,15 @@ audit = selector.graduation(student)                     # 包含第八学期
 ```
 
 ## 联调检查
+
+| 测试文件 | 主要覆盖范围 |
+|---|---|
+| [test_database.py](../tests/test_database.py) | 初始化、完整工作簿的预检与确认、账号冲突、重复导入、回滚及八学期流程 |
+| [test_selection.py](../tests/test_selection.py) | 登录转正、跨年补修、逐人结算、关窗加课与演示重置 |
+| [test_ui.py](../tests/test_ui.py) | 注册、窗口跳转、选课树与结算弹窗 |
+| [test_credit.py](../tests/test_credit.py) | 学期学分边界及毕业审核 |
+| [test_conflict.py](../tests/test_conflict.py) | 教师、教室及学生课表冲突 |
+
+完整导入测试在内存中构造班表样本。拿到排课脚本生成的文件后，另按[模拟数据生成规则](模拟数据生成规则.md)核对八学期班数，再通过管理员端预检和导入。
 
 在临时库验证新教师首次开课、跨窗口刷新待修原因、筛选后保持折叠、换班失败保留原班、同学期已通过课程禁止重选、未来通过记录不能满足先修，以及第八学期学业进度与毕业审核的差异。界面控件与操作见[前端说明](../ui/README.md)。
