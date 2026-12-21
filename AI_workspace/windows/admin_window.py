@@ -12,7 +12,7 @@ from PyQt5.QtCore import Qt
 
 from database.import_data import HEADERS, SHEETS, read_workbook, import_workbook
 from ui.generated.ui_admin import Ui_AdminWindow
-from .common import RoleWindow, append, button, group, icon, setup, tag
+from .common import RoleWindow, append, button, fit_screen, group, icon, setup, tag
 from .constants import CATEGORIES, ROLES, TERMS
 
 
@@ -24,8 +24,8 @@ class RecordDialog(QtW.QDialog):
         self.setWindowTitle(title)
         self.setMinimumWidth(420)
         form = QtW.QFormLayout(self)
-        form.setContentsMargins(24, 24, 24, 24)
-        form.setSpacing(12)
+        form.setContentsMargins(14, 12, 14, 12)
+        form.setSpacing(6)
         self.inputs = []
         for (name, options), value in zip(fields, values):
             if options:
@@ -71,7 +71,7 @@ class SettlementDialog(QtW.QDialog):
         self.term = parent.term
         self.service = self.data.semesters
         self.setWindowTitle(TERMS[self.term-1] + " · 结算与加课")
-        self.resize(780, 540)
+        fit_screen(self, 760, 495)
         layout = QtW.QVBoxLayout(self)
         layout.setContentsMargins(22, 22, 22, 22)
         layout.addWidget(QtW.QLabel("结算结果按学生分别保存。选中待处理学生，加课后点击“重新结算”。"))
@@ -86,6 +86,7 @@ class SettlementDialog(QtW.QDialog):
         layout.addWidget(self.table)
         self.selected = QtW.QLabel()
         self.selected.setWordWrap(True)
+        self.selected.setMaximumHeight(58)
         layout.addWidget(self.selected)
         self.search = QtW.QLineEdit()
         self.search.setPlaceholderText("按课程、编号或教师筛选本学期教学班")
@@ -139,6 +140,7 @@ class SettlementDialog(QtW.QDialog):
             classes = self.data.selector.get_enrollments(sid, self.term, "formal")
             self.taken = {c.course_id for c in classes}
             self.selected.setText("已选课程  " + ("、".join(c.course.name for c in classes) or "无"))
+            self.selected.setToolTip(self.selected.text())
             if row["settled"] == 0 and row["current_term"] == self.term:
                 self.student = sid
         self.retry_btn.setEnabled(bool(self.student))
@@ -303,7 +305,9 @@ class AdminWindow(RoleWindow, Ui_AdminWindow):
         search = QtW.QLineEdit()
         search.setPlaceholderText("按课程编号或名称搜索")
         items = QtW.QListWidget()
-        items.setMinimumHeight(155)
+        items.setMinimumHeight(86)
+        items.setSizePolicy(QtW.QSizePolicy.Expanding, QtW.QSizePolicy.Ignored)
+        fit_screen(dialog, 500, 500)
         for c in self.data.courses:
             if c.code == exclude:
                 continue

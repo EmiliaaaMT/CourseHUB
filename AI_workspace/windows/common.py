@@ -76,6 +76,14 @@ def style(window, cover=False):
         btn.setCursor(Qt.PointingHandCursor)
 
 
+def fit_screen(window, width, height):
+    """按 Qt 的逻辑像素计算可用区域，给标题栏和边框留出空间。"""
+    screen = QtW.QApplication.screenAt(QtG.QCursor.pos()) or QtW.QApplication.primaryScreen()
+    area = screen.availableGeometry()
+    window.resize(min(width, area.width() - 24), min(height, area.height() - 56))
+    window.move(area.center() - window.rect().center())
+
+
 def button(text, callback, kind="link"):
     btn = QtW.QPushButton(text)
     btn.setProperty("kind", kind)
@@ -171,7 +179,6 @@ class RoleWindow(QtW.QWidget):
         self.label_members.hide()
         self.combo_semester.addItems(TERMS)
         self.combo_semester.setCurrentIndex(data.term-1)
-        self.combo_semester.setMinimumWidth(164)
         self.combo_semester.currentIndexChanged.connect(self.refresh)
         self.btn_logout.setIcon(icon("logout"))
         self.btn_logout.clicked.connect(self.close)
@@ -186,17 +193,31 @@ class RoleWindow(QtW.QWidget):
             btn.clicked.connect(lambda checked, k=key: self.go(k))
         self.btn_logout.setText("  退出登录")
         style(self)
-        self.layout_stats.setSpacing(56)
-        self.layout_stats.setContentsMargins(28, 25, 16, 25)
-        self.setMinimumSize(970, 600)
-        available = QtW.QApplication.primaryScreen().availableGeometry()
-        self.resize(min(self.width(), available.width()-20), min(self.height(), available.height()-52))
+        self.frame_sidebar.setFixedWidth(166)
+        self.layout_sidebar.setContentsMargins(10, 14, 10, 10)
+        self.layout_sidebar.setSpacing(4)
+        self.layout_panel.setContentsMargins(12, 10, 12, 6)
+        self.layout_stats.setSpacing(28)
+        self.combo_semester.setMinimumWidth(146)
+        for page in range(self.stack.count()):
+            self.stack.widget(page).layout().setSpacing(9)
+
+        # 筛选栏或表单过宽时仅滚动内容区，保留导航和学期选择。
+        scroll = QtW.QScrollArea()
+        scroll.setFrameShape(QtW.QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.frame_panel)
+        self.layout_main.addWidget(scroll, 1)
+        self.setMinimumSize(760, 460)
+        fit_screen(self, 1100, 690)
 
     def resizeEvent(self, event):
-        compact = self.height() < 690
-        self.frame_summary.setFixedHeight(92 if compact else 116)
-        self.layout_stats.setContentsMargins(28, 14 if compact else 25, 16, 14 if compact else 25)
-        self.layout_main.setSpacing(12 if compact else 18)
+        compact = self.height() < 700 or self.width() < 1050
+        self.frame_summary.setFixedHeight(74 if compact else 100)
+        self.layout_stats.setContentsMargins(18, 8, 14, 8)
+        margin = 12 if compact else 20
+        self.layout_main.setContentsMargins(margin, margin, margin, margin)
+        self.layout_main.setSpacing(8 if compact else 14)
         super().resizeEvent(event)
 
     @property

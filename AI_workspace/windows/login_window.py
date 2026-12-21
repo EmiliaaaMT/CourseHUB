@@ -4,7 +4,7 @@ from PyQt5.QtCore import Qt
 
 from ui.generated.ui_login import Ui_LoginWindow
 from .admin_window import AdminWindow
-from .common import button, icon, style
+from .common import button, fit_screen, icon, style
 from .student_window import StudentWindow
 from .teacher_window import TeacherWindow
 
@@ -51,11 +51,17 @@ class LoginWindow(QtW.QWidget, Ui_LoginWindow):
         self.session = None
         style(self, cover=True)
         self.team = QtW.QLabel("项目开发团队\n余盛超    1025004021\n王梦硕    1025004046\n邹浩亮    1025004016")
-        self.team.setStyleSheet("color: #004581; font-size: 14px; background: rgba(255,255,255,220); padding: 10px; border-radius: 8px;")
+        self.team.setStyleSheet("color: #004581; font-size: 13px; background: rgba(255,255,255,220); padding: 10px; border-radius: 8px;")
         panel = QtW.QVBoxLayout(self.frame_reserve)
         panel.setContentsMargins(0, 0, 0, 0)
         panel.addWidget(self.team, 0, Qt.AlignLeft | Qt.AlignTop)
-        self.setMinimumSize(930, 570)
+        self.frame_signin.setFixedWidth(366)
+        self.frame_reserve.setMinimumHeight(116)
+        self.layout_cover.setContentsMargins(24, 24, 24, 24)
+        self.layout_signin.setContentsMargins(32, 10, 32, 10)
+        self.layout_signin.setSpacing(8)
+        self.setMinimumSize(720, 450)
+        fit_screen(self, 900, 550)
         self.edit_username.addAction(icon("profile"), QtW.QLineEdit.LeadingPosition)
         self.edit_password.addAction(icon("lock"), QtW.QLineEdit.LeadingPosition)
         eye = self.edit_password.addAction(icon("eye"), QtW.QLineEdit.TrailingPosition)

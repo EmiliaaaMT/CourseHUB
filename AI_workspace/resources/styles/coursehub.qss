@@ -1,6 +1,6 @@
 QWidget {
     font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-    font-size: 14px;
+    font-size: 13px;
     color: #16335a;
 }
 #LoginWindow, #StudentWindow, #AdminWindow, #TeacherWindow, QDialog {
@@ -13,10 +13,10 @@ QLabel { background: transparent; }
 #frame_panel { border: 1px solid #d9e7f7; border-radius: 15px; }
 #frame_line { background: #d9e7f7; margin: 0; }
 #label_brand { font: bold 21px "Segoe UI"; color: #00489b; }
-#frame_sidebar #label_brand { font-size: 18px; }
-#label_title { font-size: 25px; font-weight: bold; color: #16335a; }
-#label_headline { font-size: 34px; font-weight: bold; color: #00489b; }
-#label_tagline { color: #5a7596; font-size: 17px; }
+#frame_sidebar #label_brand { font-size: 16px; }
+#label_title { font-size: 22px; font-weight: bold; color: #16335a; }
+#label_headline { font-size: 29px; font-weight: bold; color: #00489b; }
+#label_tagline { color: #5a7596; font-size: 16px; }
 #label_badge, #label_avatar, QLabel[tag="true"] {
     background: #fbc641; color: #1b3a5c; border-radius: 6px;
     font-size: 12px; padding: 4px 9px; font-weight: bold;
@@ -34,12 +34,12 @@ QLabel { background: transparent; }
 #label_demo { padding-top: 13px; }
 #label_account, #label_password { padding-top: 8px; }
 #label_key1, #label_key2, #label_key3 { color: #4a6488; font-size: 13px; }
-#label_value1, #label_value2, #label_value3 { font-size: 23px; color: #16335a; font-weight: bold; }
+#label_value1, #label_value2, #label_value3 { font-size: 20px; color: #16335a; font-weight: bold; }
 #label_value1 { color: #00489b; }
 #label_plan, #label_credits, #label_profile, #label_calendar, #label_classes,
-#label_terms, #label_upload, #label_picked, #label_roster { font-size: 17px; font-weight: bold; }
+#label_terms, #label_upload, #label_picked, #label_roster { font-size: 16px; font-weight: bold; }
 QPushButton, QLineEdit, QComboBox, QAbstractSpinBox {
-    min-height: 36px; padding: 0 12px;
+    min-height: 31px; padding: 0 8px;
     background: white; border: 1px solid #d9e7f7; border-radius: 8px;
 }
 QLineEdit { selection-background-color: #cfe0f4; }
@@ -59,15 +59,15 @@ QComboBox QAbstractItemView::item { min-height: 32px; }
 QPushButton { color: #3a5578; font-weight: 500; }
 QPushButton:hover { color: #00489b; background: #f2f7fd; border-color: #b9d2ee; }
 QPushButton:pressed { background: #d9e7f7; }
-#frame_signin QLineEdit, #btn_login { min-height: 44px; }
+#frame_signin QLineEdit, #btn_login { min-height: 38px; }
 #btn_login, #btn_add_user, #btn_add_course, #btn_save, #btn_create, #btn_preview,
 QPushButton[kind="primary"] { background: #00489b; color: white; border: 0; font-weight: bold; }
 #btn_login:hover, #btn_add_user:hover, #btn_add_course:hover, #btn_save:hover,
 #btn_create:hover, #btn_preview:hover, QPushButton[kind="primary"]:hover { background: #003a7d; }
 #frame_sidebar QPushButton, #btn_exit {
-    border: none; color: #5a7096; border-radius: 9px; min-height: 43px;
+    border: none; color: #5a7096; border-radius: 9px; min-height: 34px;
 }
-#frame_sidebar QPushButton { text-align: left; padding-left: 16px; font-size: 15px; }
+#frame_sidebar QPushButton { text-align: left; padding-left: 10px; font-size: 14px; }
 #frame_sidebar QPushButton:hover, #btn_exit:hover { background: #f2f7fd; }
 #frame_sidebar QPushButton:checked { background: #e8f0fa; color: #00489b; font-weight: bold; border-left: 3px solid #fbc641; }
 QTableWidget, QTreeWidget { border: none; background: white; outline: none; gridline-color: #e8f0fa; }
@@ -76,7 +76,7 @@ QTableWidget::item:hover, QTreeWidget::item:hover { background: #f4f8fd; }
 QTreeWidget::item:selected { background: #d9e7f7; color: #00489b; }
 QHeaderView::section, QTableCornerButton::section {
     background: #e8f0fa; border: none; color: #4a6488;
-    font-weight: bold; font-size: 13px; padding: 10px 4px;
+    font-weight: bold; font-size: 13px; padding: 7px 4px;
 }
 QTableWidget QPushButton, QTreeWidget QPushButton { min-height: 29px; padding: 0 10px; font-size: 13px; border-radius: 7px; }
 QPushButton[kind="link"] { color: #00489b; background: #e8f0fa; border: none; }
