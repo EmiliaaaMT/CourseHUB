@@ -238,3 +238,16 @@ WHEN OLD.mode='formal'
 BEGIN
     DELETE FROM semester_confirmations WHERE student_id=OLD.student_id AND semester_id=OLD.semester_id;
 END;
+
+-- 只有本轮自助注册或由管理员新建的学生参与演示，旧库学生不自动加入。
+CREATE TABLE IF NOT EXISTS demo_students (
+    student_id TEXT PRIMARY KEY REFERENCES students(student_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS semester_results (
+    student_id TEXT NOT NULL REFERENCES demo_students(student_id) ON DELETE CASCADE,
+    semester_id INTEGER NOT NULL REFERENCES semesters(semester_id),
+    settled INTEGER NOT NULL CHECK (settled IN (0,1)),
+    credits REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(student_id, semester_id)
+);

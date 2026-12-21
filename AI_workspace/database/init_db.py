@@ -132,6 +132,9 @@ def init_database(db_path=None, schema_path=None):
             )
 
         sync_credit_limits(conn)
+        if not conn.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
+            from services.login_service import STAFF_PASSWORD, insert_account
+            insert_account(conn, "admin", "教务管理员", "admin", STAFF_PASSWORD)
         if conn.execute("SELECT 1 FROM seed_versions WHERE version='gis2024-v2'").fetchone():
             conn.commit()
             return target

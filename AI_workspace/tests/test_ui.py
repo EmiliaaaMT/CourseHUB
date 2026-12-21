@@ -11,8 +11,10 @@ from PyQt5.QtTest import QTest
 from windows.login_window import LoginWindow, WINDOWS
 from tempfile import TemporaryDirectory
 from windows.session import Session
-from windows.constants import ACCOUNTS
 from windows.teacher_window import ClassDialog
+
+
+ACCOUNTS = {"student": "20240001", "teacher": "T001", "admin": "admin"}
 
 
 class UiTest(unittest.TestCase):
@@ -26,6 +28,8 @@ class UiTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name)/"ui.db"
         self.data = Session(self.path)
+        self.data.register("学生", "20240001", "demo")
+        self.data.admin.create_user("T001", "教师", "teacher")
         self.data.admin.set_progress("20240001",3,["10121121088"])
         self.data.admin.create_course("GIS","GIS程序设计实验","专业选修",3.5,3,["10121121088"])
         for number,slots in [("01",[(0,1,2,"101"),(3,3,4,"102")]),("02",[(1,1,2,"103")])]:
@@ -34,7 +38,7 @@ class UiTest(unittest.TestCase):
 
     def window(self, role):
         session = Session(self.path)
-        self.assertEqual(session.authenticate(ACCOUNTS[role],"demo"),role)
+        self.assertEqual(session.authenticate(ACCOUNTS[role], "demo" if role=="student" else "123456"),role)
         session.term = 3
         win = WINDOWS[role](session)
         win.setAttribute(Qt.WA_DontShowOnScreen)
@@ -52,12 +56,13 @@ class UiTest(unittest.TestCase):
         self.assertIn("王梦硕", login.team.text())
         login.btn_login.click()
         self.assertIn("填写", login.label_error.text())
-        login.fill("student")
+        login.edit_username.setText(ACCOUNTS["student"])
         login.edit_password.setText("wrong")
         login.btn_login.click()
         self.assertIn("有误", login.label_error.text())
         for role, window in WINDOWS.items():
-            getattr(login, "btn_" + role).click()
+            login.edit_username.setText(ACCOUNTS[role])
+            login.edit_password.setText("demo" if role == "student" else "123456")
             with patch.object(window, "show") as show:
                 login.btn_login.click()
             show.assert_called_once()
@@ -66,6 +71,50 @@ class UiTest(unittest.TestCase):
             login.session.btn_logout.click()
             self.assertIsNone(login.session)
             self.assertTrue(login.isVisible())
+
+    def test_registration(self):
+        from windows.login_window import RegistrationDialog
+        login = LoginWindow(self.data)
+        self.addCleanup(login.close)
+        def submit(dialog):
+            dialog.submit.click()
+            self.assertTrue(dialog.error.text())
+            dialog.name.setText("新同学")
+            dialog.account.setText("20261221")
+            dialog.password.setText("my-pass")
+            dialog.submit.click()
+            return dialog.result()
+        with patch.object(RegistrationDialog,"exec_",submit):
+            login.btn_register.click()
+        self.assertEqual(login.edit_username.text(),"20261221")
+        self.assertEqual(login.edit_password.text(),"")
+        self.assertEqual(login.data.authenticate("20261221","my-pass"),"student")
+
+    def test_settlement_dialog(self):
+        from windows.admin_window import SettlementDialog
+        admin = self.window("admin")
+        admin.btn_terms.click()
+        self.data.admin.create_course("F","补充课程","个性课程",15,3)
+        self.assertTrue(self.data.teaching.create_teaching_class("F","T001",3,"01",30,[(4,5,6,"109")])[0])
+        def handle(d):
+            self.assertTrue(d.student)
+            d.search.setText("补充课程")
+            self.assertEqual(d.choices.count(),1)
+            d.add_btn.click()
+            self.assertIn("添加", d.notice.text())
+            d.retry_btn.click()
+            self.assertIn("结算成功", d.notice.text())
+            self.assertFalse(d.add_btn.isEnabled())
+            return d.Accepted
+        with patch.object(QtW.QMessageBox,"question",return_value=QtW.QMessageBox.Yes), \
+                patch.object(SettlementDialog,"exec_",handle):
+            admin.advance_btn.click()
+        self.assertEqual(self.data.progress("20240001")[0],4)
+        admin.combo_semester.setCurrentIndex(7)
+        self.assertEqual(admin.advance_btn.text(),"结束第八学期")
+        with patch.object(QtW.QMessageBox,"warning",return_value=QtW.QMessageBox.Yes):
+            admin.reset_btn.click()
+        self.assertEqual(self.data.progress("20240001"), (1,set()))
 
     def test_navigation(self):
         for role in WINDOWS:
@@ -147,7 +196,7 @@ class UiTest(unittest.TestCase):
         self.assertIn("暂无教学班", student.data.pending[code])
         self.data.admin.create_user("T999", "新教师", "teacher")
         session = Session(self.path)
-        self.assertEqual(session.authenticate("T999", "demo"), "teacher")
+        self.assertEqual(session.authenticate("T999", "123456"), "teacher")
         session.term = 3
         teacher = WINDOWS["teacher"](session)
         self.addCleanup(teacher.close)
@@ -230,6 +279,6 @@ class UiTest(unittest.TestCase):
         book.active.append(["地图学", 3])
         book.save(buffer)
         buffer.seek(0)
-        with patch("openpyxl.load_workbook", return_value=openpyxl.load_workbook(buffer, read_only=True)):
+        with patch.object(Path, "read_bytes", return_value=buffer.getvalue()):
             admin.preview_file(Path("test.xlsx"))
         self.assertEqual(admin.table_upload.item(0, 0).text(), "地图学")

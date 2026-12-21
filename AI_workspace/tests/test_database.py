@@ -2,10 +2,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from contextlib import closing
-from openpyxl import Workbook
+from copy import deepcopy
+from io import BytesIO
+import json
+from openpyxl import Workbook, load_workbook
+from windows.session import Session
 from database.connection import get_connection
 from database.init_db import init_database
-from database.import_data import HEADERS, import_electives
+from database.import_data import HEADERS, import_electives, read_workbook, import_workbook, SHEETS
 from services.admin_service import AdminService
 from services.selection_service import SelectionService
 from services.teaching_service import TeachingService
@@ -93,8 +97,13 @@ class TestDatabase(unittest.TestCase):
         from PyQt5.QtWidgets import QApplication
         app = QApplication.instance() or QApplication([])
         session = Session(self.path.with_name("ui.db"))
+        session.register("学生", "20240001", "demo")
+        session.admin.create_user("T001", "教师", "teacher")
+        for i, course in enumerate(c for c in session.catalog.get_all_courses() if c.term == 1):
+            session.teaching.create_teaching_class(course.code, "T001", 1, "01", 60,
+                [(i//5, i%5*2+1, i%5*2+2, "示例教室")])
         for name in ("admin","20240001","T001"):
-            role = session.authenticate(name,"demo")
+            role = session.authenticate(name,"demo" if name=="20240001" else "123456")
             win = WINDOWS[role](session)
             if role=="student":
                 self.assertEqual(len(win.picked),9)
@@ -171,7 +180,8 @@ class TestDatabase(unittest.TestCase):
         from PyQt5.QtCore import Qt
         app = QApplication.instance() or QApplication([])
         session = Session(self.path.with_name("admin.db"))
-        session.authenticate("admin","demo")
+        session.register("学生", "20240001", "demo")
+        session.authenticate("admin","123456")
         win = AdminWindow(session)
         def save(dialog):
             dialog.inputs[1].setText("修改姓名")
@@ -272,3 +282,147 @@ class TestDatabase(unittest.TestCase):
         self.assertIn("GIS程序设计语言",msg)
         self.assertIn("地理信息系统概论",msg)
         self.assertIn("空间数据库原理（可同修）",catalog.get_course_by_id("10104112033").get_prerequisite_text())
+
+
+def sample():
+    """仅在内存中构造导入样本，验证完整八学期数据。"""
+    root = Path(__file__).resolve().parents[1]/"data"
+    plan = json.loads((root/"gis2024.json").read_text(encoding="utf8"))
+    source = load_workbook(root/"CourseHUB_全校选修课程清单.xlsx", read_only=True, data_only=True)
+    try:
+        public = list(source.worksheets[0].values)[1:]
+    finally:
+        source.close()
+    book = Workbook()
+    book.remove(book.active)
+    for key, header in SHEETS.items():
+        book.create_sheet(key).append(header)
+    for item in public:
+        book["公共课程"].append(item)
+    for i in range(70):
+        book["教师"].append([f"T{i:03}",f"教师{i}","学院","专业" if i<20 else "公共"])
+    for term in range(1,9):
+        def put(code, name, num, teacher, slots):
+            key = f"{code}-S{term}-{num}"
+            book["教学班"].append([key, code, name, term, num, f"T{teacher:03}", 35])
+            for day, start in slots:
+                book["上课时段"].append([key, day, start, start+1, f"教室{teacher}"])
+        k = 0
+        for code,name,*rest in sorted(plan,key=lambda r:r[6]!=term):
+            if term<rest[4] or (term-rest[4])%2:
+                continue
+            slots = [(1+k%5, 1+(k//5%4)*2)]
+            if name in ("高等数学A上","高等数学A下","大学物理B"):
+                slots.append((1+(k+1)%5, 1+((k+1)//5%4)*2))
+            # 不同的教室与教师可同时开设不同课程的补修班。
+            put(code,name,"01",(k+5*(k//20))%20,slots)
+            k += len(slots)
+        for i, row in enumerate(public + public[:50]):
+            put(row[0],row[1],"01" if i<200 else "02",20+i%50,[(1+i//50,9)])
+    stream = BytesIO()
+    book.save(stream)
+    return stream.getvalue()
+
+
+class WorkbookTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.content = sample()
+        cls.tables = read_workbook(cls.content)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)/"book.db"
+        self.s = Session(self.path)
+
+    def test_full_import(self):
+        report = import_workbook(self.path,"admin",self.tables)
+        self.assertFalse(report["errors"],report["errors"][:5])
+        self.assertEqual(len(self.s.catalog.get_courses()),0)
+        report = import_workbook(self.path,"admin",self.tables,preview=False)
+        self.assertEqual(report["added"],{"教师":70,"教学班":2196,"上课时段":2208,"公共课程":200})
+        self.assertEqual(len(self.s.catalog.get_courses()),2196)
+        self.assertEqual(len(self.s.catalog.get_all_courses()),268)
+        self.assertEqual(self.s.authenticate("T000","123456"),"teacher")
+        self.s.register("测试","student","123")
+        self.s.selector.enter_semester("student",1)
+        self.assertEqual(len(self.s.selector.get_enrollments("student",1)),9)
+        report = import_workbook(self.path,"admin",self.tables,preview=False)
+        self.assertFalse(report["errors"], report["errors"][:5])
+        self.assertEqual(report["skipped"]["教学班"],2196)
+        self.assertFalse(report["added"])
+        self.assertEqual(len(self.s.selector.get_enrollments("student",1)),9)
+
+    def test_eight_terms(self):
+        s = self.s
+        self.assertTrue(s.register("测试", "student", "pw")[0])
+        report = import_workbook(self.path, "admin", self.tables, preview=False)
+        self.assertFalse(report["errors"], report["errors"][:3])
+        s.authenticate("admin", "123456")
+        for term, credits in enumerate((16.75, 30.25, 20.75, 20.75, 7.25, 8.25, 0.25, 0.25), 1):
+            s.admin.open_semester(term, "2020-01-01 00:00", "2099-01-01 00:00")
+            pending = s.selector.enter_semester("student", term, "formal")
+            self.assertFalse(pending, (term, pending))
+            required = s.selector.get_enrollments("student", term, "formal")
+            self.assertEqual(sum(t.course.credits for t in required), credits)
+            if term in (5, 6):
+                options = [t for t in s.classes if t.term == term and t.course.category in
+                           ("通识选修", "个性课程", "专业选修")]
+                for t in sorted(options, key=lambda x: -x.course.credits):
+                    if s.selector.select_course("student", t.class_id, "formal")[0]:
+                        credits += t.course.credits
+                        if credits >= 15:
+                            break
+            result, = s.semesters.advance(term)
+            self.assertTrue(result["settled"], (term, result))
+            self.assertEqual(s.progress("student")[0], min(term+1, 8))
+        self.assertFalse(s.selector.graduation("student")["missing"])
+
+    def test_preview_and_confirmation(self):
+        from PyQt5 import QtWidgets as QtW
+        from windows.admin_window import AdminWindow
+        from unittest.mock import patch
+        app = QtW.QApplication.instance() or QtW.QApplication([])
+        self.assertEqual(self.s.authenticate("admin","123456"), "admin")
+        admin = AdminWindow(self.s)
+        admin.go("upload")
+        path = self.path.with_suffix(".xlsx")
+        path.write_bytes(self.content)
+        with patch.object(admin, "report_import") as message:
+            admin.preview_file(path)
+            self.assertFalse(message.called, message.call_args)
+            self.assertEqual(admin.combo_source.count(), 4)
+            self.assertFalse(admin.data.classes)
+            admin.combo_source.setCurrentIndex(2)
+            self.assertEqual(admin.table_upload.horizontalHeaderItem(0).text(),"教学班编号")
+            admin.confirm_import.click()
+            self.assertEqual(len(admin.data.classes),2196)
+            self.assertEqual(message.call_args.args[2], [])
+        admin.close()
+        app.processEvents()
+
+    def test_account_collision_after_preview(self):
+        self.assertFalse(import_workbook(self.path, "admin", self.tables)["errors"])
+        self.assertTrue(self.s.register("学生", "T000", "pw")[0])
+        with self.assertRaises(PermissionError):
+            import_workbook(self.path, "T000", self.tables, preview=False)
+        result = import_workbook(self.path, "admin", self.tables, preview=False)
+        self.assertIn("教师 第2行 T000", result["errors"][0])
+        self.assertEqual(result["conflicts"]["教师"], 1)
+        self.assertFalse(result["added"])
+        self.assertEqual(self.s.authenticate("T000", "pw"), "student")
+        self.assertEqual(len(self.s.courses), 68)
+        self.assertFalse(self.s.classes)
+        self.assertEqual(len(self.s.users), 2)
+
+    def test_conflict_rolls_back(self):
+        broken = deepcopy(self.tables)
+        idx, row = broken["上课时段"][-1]
+        broken["上课时段"][-1] = idx, (*row[:-1],"不同教室")
+        report = import_workbook(self.path,"admin",broken,preview=False)
+        self.assertIn("跨学期",report["errors"][0])
+        self.assertFalse(report["added"])
+        self.assertFalse(self.s.catalog.get_courses())
+        self.assertEqual(len(self.s.admin.list_users()),1)
+        self.assertEqual(len(self.s.catalog.get_all_courses()),68)

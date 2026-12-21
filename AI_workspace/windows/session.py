@@ -1,6 +1,6 @@
 """把 SQLite 服务适配到现有窗口。"""
 from database.init_db import init_database
-from services.admin_service import AdminService
+from services.admin_service import AdminService, SemesterService
 from services.course_service import CourseService
 from services.login_service import LoginService
 from services.schedule_service import ScheduleService
@@ -8,7 +8,7 @@ from services.selection_service import SelectionService, parse_datetime_text
 from services.teaching_service import TeachingService
 from services.prerequisite_service import GraduationError
 from models.course import CATEGORY_MIN_CREDITS
-from .constants import ROLES, ACCOUNTS
+from .constants import ROLES
 
 
 class Session:
@@ -19,21 +19,22 @@ class Session:
         self.teaching = TeachingService(path)
         self.selector = SelectionService(path)
         self.catalog = CourseService(path)
-        if not self.admin.list_users():
-            for role, code in ACCOUNTS.items():
-                self.admin.create_user(code, "示例" + ROLES[role], role)
-            for i,c in enumerate(self.catalog.get_all_courses()):
-                if c.term == 1 and c.category != "专业选修":
-                    start = i % 5 * 2 + 1
-                    self.teaching.create_teaching_class(c.code,ACCOUNTS["teacher"],1,"01",60,
-                                                        [(i//5,start,start+1,"示例教室")])
+        self.semesters = None
+
+    def register(self, name, account, password):
+        if not name.strip() or not account.strip() or not password.strip():
+            return False, "请填写姓名、账号和密码。"
+        return self.admin.create_user(account, name, "student", password)
 
     def authenticate(self, account,password):
+        self.semesters = None
         result = LoginService(self.path).login(account,password)
         if not result["success"]:
             return None
         user = result["user"]
-        self.account = account
+        self.account = user.username
+        if user.role == "admin":
+            self.semesters = SemesterService(self.path, user.user_id)
         self.student = getattr(user,"student_id",None)
         self.teacher_id = getattr(user,"teacher_id",None)
         self.term = self.progress(self.student)[0] if self.student else 1

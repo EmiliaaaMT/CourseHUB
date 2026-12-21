@@ -47,32 +47,6 @@ def build_course(row, prereq_map):
     )
 
 
-def load_slots_for_class(conn, class_id):
-    """查询某个教学班的全部上课时段。"""
-    rows = conn.execute(
-        """
-        SELECT * FROM schedules
-        WHERE class_id = ?
-        ORDER BY weekday, start_period, end_period
-        """,
-        (class_id,),
-    ).fetchall()
-    slots = []
-    for row in rows:
-        slots.append(
-            ScheduleSlot(
-                weekday=row["weekday"],
-                start_period=row["start_period"],
-                end_period=row["end_period"],
-                classroom=row["classroom"],
-                schedule_id=row["schedule_id"],
-                class_id=row["class_id"],
-                teaching_type=row["teaching_type"],
-            )
-        )
-    return slots
-
-
 def count_formal_enrolled(conn, class_id):
     """统计某个教学班当前的正式已选人数。"""
     row = conn.execute(
@@ -83,6 +57,89 @@ def count_formal_enrolled(conn, class_id):
         (class_id,),
     ).fetchone()
     return int(row["cnt"])
+
+
+def load_classes(conn, prereq_map, *, semester_id=None, category=None, weekday=None,
+                 keyword=None, credits=None, class_id=None, student_id=None, mode=None):
+    """课程列表与事务内选课共用同一查询，选课列表保持原选入顺序。"""
+    sql = """
+        SELECT tc.*, u.name AS teacher_name,
+               (SELECT count(*) FROM enrollments e WHERE e.class_id=tc.class_id
+                AND e.mode='formal' AND e.status='selected') AS enrolled_count,
+               c.course_name, c.english_name, c.category, c.department,
+               c.credits, c.total_hours, c.theory_hours, c.experiment_hours,
+               c.computer_hours, c.practice_hours, c.recommended_semester,
+               c.min_semester, c.assessment_type, c.description
+        FROM teaching_classes tc
+        JOIN courses c ON c.course_id = tc.course_id
+        JOIN teachers t ON t.teacher_id = tc.teacher_id
+        JOIN users u ON u.user_id = t.user_id
+    """
+    params = []
+    if student_id is not None:
+        sql += """ JOIN enrollments picked ON picked.class_id=tc.class_id
+                   AND picked.student_id=? AND picked.mode=? AND picked.status='selected' """
+        params.extend((student_id, mode))
+    sql += " WHERE 1 = 1"
+    if class_id is not None:
+        sql += " AND tc.class_id = ?"
+        params.append(class_id)
+    if semester_id is not None:
+        sql += " AND tc.semester_id = ?"
+        params.append(int(semester_id))
+    if category and category != "全部类别":
+        sql += " AND c.category = ?"
+        params.append(category)
+    if keyword and str(keyword).strip():
+        like_kw = "%" + str(keyword).strip() + "%"
+        sql += " AND (c.course_name LIKE ? OR c.course_id LIKE ? OR u.name LIKE ?)"
+        params.append(like_kw)
+        params.append(like_kw)
+        params.append(like_kw)
+
+    if credits is not None:
+        sql += " AND c.credits = ?"
+        params.append(float(credits))
+    if student_id is None:
+        sql += " ORDER BY tc.semester_id, tc.course_id, tc.class_number"
+    else:
+        sql += " ORDER BY tc.semester_id, picked.enrollment_id"
+    rows = conn.execute(sql, params).fetchall()
+
+    # 批量读取课表，避免八学期列表对每个班单独查询时段和名额。
+    slots_by_id = {row["class_id"]: [] for row in rows}
+    ids = list(slots_by_id)
+    for i in range(0, len(ids), 900):
+        batch = ids[i:i+900]
+        marks = ",".join("?" for _ in batch)
+        for slot in conn.execute(f"""SELECT * FROM schedules WHERE class_id IN ({marks})
+                ORDER BY class_id, weekday, start_period, end_period""", batch):
+            slots_by_id[slot["class_id"]].append(ScheduleSlot(**dict(slot)))
+
+    classes = []
+    for row in rows:
+        slots = slots_by_id[row["class_id"]]
+        if weekday is not None and not any(slot.weekday == int(weekday) for slot in slots):
+            continue
+        course = build_course(row, prereq_map)
+        tc = TeachingClass(
+            class_id=row["class_id"],
+            course_id=row["course_id"],
+            teacher_id=row["teacher_id"],
+            semester_id=row["semester_id"],
+            class_number=row["class_number"],
+            class_name=row["class_name"],
+            teacher_name=row["teacher_name"],
+            capacity=row["capacity"],
+            enrolled_count=row["enrolled_count"],
+            target_major=row["target_major"],
+            target_grade=row["target_grade"],
+            status=row["status"],
+            schedule_slots=slots,
+            course=course,
+        )
+        classes.append(tc)
+    return classes
 
 
 class CourseService:
@@ -153,85 +210,20 @@ class CourseService:
         finally:
             conn.close()
 
-    def get_courses(self, semester_id=None, category=None, weekday=None, keyword=None, credits=None):
+    def get_courses(self, semester_id=None, category=None, weekday=None, keyword=None, credits=None, *, class_id=None):
         """查询指定学期的教学班列表（含课程信息、教师姓名、时段、正式已选人数）。"""
         conn = get_connection(self.db_path)
         try:
             prereq_map = load_prerequisites_map(conn)
-            sql = """
-                SELECT tc.*, u.name AS teacher_name,
-                       c.course_name, c.english_name, c.category, c.department,
-                       c.credits, c.total_hours, c.theory_hours, c.experiment_hours,
-                       c.computer_hours, c.practice_hours, c.recommended_semester,
-                       c.min_semester, c.assessment_type, c.description
-                FROM teaching_classes tc
-                JOIN courses c ON c.course_id = tc.course_id
-                JOIN teachers t ON t.teacher_id = tc.teacher_id
-                JOIN users u ON u.user_id = t.user_id
-                WHERE 1 = 1
-            """
-            params = []
-            if semester_id is not None:
-                sql += " AND tc.semester_id = ?"
-                params.append(int(semester_id))
-            if category and category != "全部类别":
-                sql += " AND c.category = ?"
-                params.append(category)
-            if keyword and str(keyword).strip():
-                like_kw = "%" + str(keyword).strip() + "%"
-                sql += " AND (c.course_name LIKE ? OR c.course_id LIKE ? OR u.name LIKE ?)"
-                params.append(like_kw)
-                params.append(like_kw)
-                params.append(like_kw)
-
-            if credits is not None:
-                sql += " AND c.credits = ?"
-                params.append(float(credits))
-            sql += " ORDER BY tc.semester_id, tc.course_id, tc.class_number"
-            rows = conn.execute(sql, params).fetchall()
-
-            classes = []
-            for row in rows:
-                slots = load_slots_for_class(conn, row["class_id"])
-                if weekday is not None:
-                    matched_day = False
-                    for slot in slots:
-                        if slot.weekday == int(weekday):
-                            matched_day = True
-                            break
-                    if not matched_day:
-                        continue
-
-                course = build_course(row, prereq_map)
-                enrolled_count = count_formal_enrolled(conn, row["class_id"])
-                tc = TeachingClass(
-                    class_id=row["class_id"],
-                    course_id=row["course_id"],
-                    teacher_id=row["teacher_id"],
-                    semester_id=row["semester_id"],
-                    class_number=row["class_number"],
-                    class_name=row["class_name"],
-                    teacher_name=row["teacher_name"],
-                    capacity=row["capacity"],
-                    enrolled_count=enrolled_count,
-                    target_major=row["target_major"],
-                    target_grade=row["target_grade"],
-                    status=row["status"],
-                    schedule_slots=slots,
-                    course=course,
-                )
-                classes.append(tc)
-            return classes
+            return load_classes(conn, prereq_map, semester_id=semester_id, category=category,
+                                weekday=weekday, keyword=keyword, credits=credits, class_id=class_id)
         finally:
             conn.close()
 
     def get_teaching_class_by_id(self, class_id):
         """按教学班编号查询单个教学班对象。"""
-        all_classes = self.get_courses()
-        for tc in all_classes:
-            if tc.class_id == class_id:
-                return tc
-        return None
+        rows = self.get_courses(class_id=class_id)
+        return rows[0] if rows else None
 
 
 def get_courses(semester_id=None, db_path=None):
