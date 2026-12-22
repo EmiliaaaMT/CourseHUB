@@ -54,12 +54,26 @@ def _upgrade_plan(conn, rows):
         conn.executemany("DELETE FROM prerequisites WHERE course_id=? AND prerequisite_id=?",
                          [(cid, p) for p in current - set(parents)])
         for parent in set(parents) - current:
-            # 旧库可能已经添加了反向依赖，不能引入循环。
-            cycle = conn.execute("""WITH RECURSIVE ancestors(id) AS (
-                SELECT ? UNION SELECT p.prerequisite_id FROM prerequisites p
-                JOIN ancestors a ON a.id=p.course_id)
-                SELECT 1 FROM ancestors WHERE id=?""", (parent, cid)).fetchone()
-            if cycle:
+            # 旧库可能已经添加了反向依赖，使用普通队列检查是否会引入循环
+            visited = set()
+            queue = [parent]
+            has_cycle = False
+            while queue:
+                node_id = queue.pop(0)
+                if node_id == cid:
+                    has_cycle = True
+                    break
+                if node_id in visited:
+                    continue
+                visited.add(node_id)
+                next_rows = conn.execute(
+                    "SELECT prerequisite_id FROM prerequisites WHERE course_id = ?",
+                    (node_id,),
+                ).fetchall()
+                for next_row in next_rows:
+                    if next_row[0] not in visited:
+                        queue.append(next_row[0])
+            if has_cycle:
                 raise ValueError(f"升级先修关系时发现循环，请核对 {cid} 与 {parent}")
             conn.execute("INSERT INTO prerequisites VALUES (?,?)", (cid, parent))
 

@@ -4,24 +4,51 @@ import hashlib
 import hmac
 import secrets
 
+from config import MIN_PASSWORD_LENGTH
 from database.init_db import DEFAULT_PLAN_ID
 from database.connection import get_connection
 from models.admin import Administrator
 from models.student import Student
 from models.teacher import Teacher
 
+PBKDF2_ITERATIONS = 10_000
+
 
 def hash_password(password):
-    """使用随机盐 + SHA256 对密码进行加密，避免数据库存明文。"""
-    salt = secrets.token_hex(8)
-    digest = hashlib.sha256((salt + str(password)).encode("utf-8")).hexdigest()
-    return salt + "$" + digest
+    """使用随机盐 + PBKDF2-HMAC-SHA256 对密码进行加密，避免数据库存明文。"""
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        str(password).encode("utf-8"),
+        salt.encode("utf-8"),
+        PBKDF2_ITERATIONS,
+    ).hex()
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${digest}"
 
 
 def verify_password(password, stored_hash):
-    """检查用户输入的密码和数据库里存的哈希是否一致。"""
+    """校验输入密码与数据库哈希是否一致（同时兼容旧版 SHA256 哈希）。"""
     if not stored_hash or "$" not in stored_hash:
         return False
+
+    parts = stored_hash.split("$")
+    # 新版格式：pbkdf2_sha256$迭代次数$随机盐$十六进制摘要
+    if len(parts) == 4 and parts[0] == "pbkdf2_sha256":
+        try:
+            iterations = int(parts[1])
+        except ValueError:
+            return False
+        salt = parts[2]
+        old_digest = parts[3]
+        new_digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            str(password).encode("utf-8"),
+            salt.encode("utf-8"),
+            iterations,
+        ).hex()
+        return hmac.compare_digest(new_digest, old_digest)
+
+    # 旧版格式：随机盐$SHA256摘要
     salt, old_digest = stored_hash.split("$", 1)
     new_digest = hashlib.sha256((salt + str(password)).encode("utf-8")).hexdigest()
     return hmac.compare_digest(new_digest, old_digest)
@@ -172,8 +199,11 @@ class LoginService:
 
     def change_password(self, username, old_password, new_password):
         """修改用户密码。返回 (是否成功, 提示信息)。"""
-        if not new_password or len(str(new_password)) < 4:
-            return False, "新密码长度至少需要 4 位。"
+        new_pwd = str(new_password or "")
+        if len(new_pwd.strip()) < MIN_PASSWORD_LENGTH:
+            return False, f"新密码去除首尾空格后长度至少需要 {MIN_PASSWORD_LENGTH} 位。"
+        if new_pwd == str(old_password):
+            return False, "新密码不能与原密码相同。"
 
         conn = get_connection(self.db_path)
         try:

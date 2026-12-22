@@ -82,6 +82,7 @@ class UiTest(unittest.TestCase):
             dialog.name.setText("新同学")
             dialog.account.setText("20261221")
             dialog.password.setText("my-pass")
+            dialog.confirm_password.setText("my-pass")
             dialog.submit.click()
             return dialog.result()
         with patch.object(RegistrationDialog,"exec_",submit):

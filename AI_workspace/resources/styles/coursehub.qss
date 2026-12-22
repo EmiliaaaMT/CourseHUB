@@ -46,11 +46,15 @@ QLineEdit { selection-background-color: #cfe0f4; }
 QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus { border-color: #2f6fbf; }
 QComboBox, QAbstractSpinBox { padding-right: 26px; }
 QComboBox::drop-down, QDateTimeEdit::drop-down { border: none; width: 28px; }
-QComboBox::down-arrow, QDateTimeEdit::down-arrow, QSpinBox::down-arrow {
-    image: url(@icons/down.svg); width: 16px; height: 16px;
+QComboBox::down-arrow, QDateTimeEdit::down-arrow, QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: url(@icons/down.svg); width: 14px; height: 14px;
 }
-QSpinBox::up-arrow { image: url(@icons/up.svg); width: 16px; height: 16px; }
-QSpinBox::up-button, QSpinBox::down-button { border: none; width: 20px; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: url(@icons/up.svg); width: 14px; height: 14px;
+}
+QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
+    border: none; width: 20px; background: transparent;
+}
 QComboBox QAbstractItemView {
     background: white; outline: none; selection-background-color: #e8f0fa;
     selection-color: #00489b; padding: 4px; border: 1px solid #d9e7f7;
@@ -84,6 +88,13 @@ QPushButton[kind="link"]:hover { background: #d9e7f7; }
 QPushButton[kind="danger"] { color: #bf4658; border-color: #f0d7da; }
 QPushButton[kind="danger"]:hover { background: #fff2f3; }
 QPushButton:disabled { color: #92a0b6; background: #f2f5fa; border: none; }
+QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled {
+    color: #8d9db5;
+    background: #f2f5fa;
+    border-color: #e2e8f0;
+}
+QComboBox::drop-down:disabled { opacity: 0.35; }
+QComboBox::down-arrow:disabled { image: none; width: 0; height: 0; }
 QProgressBar { border: 0; border-radius: 5px; background: #d9e7f7; }
 QProgressBar::chunk { background: #00489b; border-radius: 5px; }
 QScrollBar:vertical { background: transparent; width: 9px; }

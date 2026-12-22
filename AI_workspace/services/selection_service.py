@@ -46,12 +46,20 @@ class SelectionService:
 
     def is_semester_open(self, semester_id, now=None):
         """判断指定学期当前是否处于正式选课开放时间内。"""
+        if isinstance(semester_id, bool):
+            return False
+        try:
+            sem_id = int(semester_id)
+        except (TypeError, ValueError):
+            return False
+        if sem_id < 1 or sem_id > 8:
+            return False
         current = now if now is not None else datetime.now()
         conn = get_connection(self.db_path)
         try:
             row = conn.execute(
                 "SELECT is_open, start_time, end_time FROM semesters WHERE semester_id = ?",
-                (int(semester_id),),
+                (sem_id,),
             ).fetchone()
             if not row or not row["is_open"]:
                 return False
@@ -125,6 +133,7 @@ class SelectionService:
             # 正式选课必须在开放学期和时间范围内
             if norm_mode == "formal":
                 if self._settled(conn, student_id, target.semester_id):
+                    conn.rollback()
                     return False, "该学期已结算。"
                 sem_row = conn.execute(
                     "SELECT is_open, start_time, end_time FROM semesters WHERE semester_id = ?",
@@ -145,6 +154,9 @@ class SelectionService:
                 conn.rollback()
                 return False, "已主动退选"
             if replace_id:
+                if replace_id == target.class_id:
+                    conn.rollback()
+                    return False, "不能将教学班替换为当前已选的同一教学班。"
                 if not any(t.class_id == replace_id and t.course_id == target.course_id for t in selected):
                     conn.rollback()
                     return False, "原教学班不存在"
@@ -218,6 +230,7 @@ class SelectionService:
 
             if norm_mode == "formal":
                 if self._settled(conn, student_id, row["semester_id"]):
+                    conn.rollback()
                     return False, "该学期已结算。"
                 sem_row = conn.execute(
                     "SELECT is_open, start_time, end_time FROM semesters WHERE semester_id = ?",
@@ -312,12 +325,16 @@ class SelectionService:
             return {}
         pending = {}
         with closing(get_connection(self.db_path)) as db:
-            courses = db.execute("""SELECT c.course_id,c.course_name FROM courses c
-                JOIN plan_courses p USING(course_id) JOIN students s USING(plan_id)
-                WHERE s.student_id=? AND s.major='地理信息科学' AND p.is_required=1
-                AND p.recommended_semester<=?
-                AND (? - p.recommended_semester) % 2=0
-                ORDER BY EXISTS (SELECT 1 FROM concurrent_allowed a WHERE a.course_id=c.course_id),p.recommended_semester,c.course_id""",(student_id,semester_id,semester_id)).fetchall()
+            courses = db.execute("""SELECT c.course_id, c.course_name FROM courses c
+                JOIN plan_courses p ON p.course_id = c.course_id
+                JOIN students s ON s.plan_id = p.plan_id
+                LEFT JOIN training_plans tp ON tp.plan_id = s.plan_id
+                WHERE s.student_id = ? AND s.major = COALESCE(tp.major, '地理信息科学')
+                  AND p.is_required = 1
+                  AND p.recommended_semester <= ?
+                  AND (? - p.recommended_semester) % 2 = 0
+                ORDER BY EXISTS (SELECT 1 FROM concurrent_allowed a WHERE a.course_id = c.course_id),
+                         p.recommended_semester, c.course_id""", (student_id, semester_id, semester_id)).fetchall()
             skip = rules.passed(db, student_id, semester_id + 1)
             skip.update(r[0] for r in db.execute("""SELECT course_id FROM enrollments
                 WHERE student_id=? AND semester_id=? AND mode=? AND status='selected'""",
@@ -359,6 +376,11 @@ class SelectionService:
     def _settled(db, student, term):
         return bool(db.execute("""SELECT 1 FROM semester_results
             WHERE student_id=? AND semester_id=? AND settled=1""", (student, term)).fetchone())
+
+    def is_settled(self, student_id, semester_id):
+        """查询指定学生在该学期是否已完成结算。"""
+        with closing(get_connection(self.db_path)) as db:
+            return self._settled(db, student_id, semester_id)
 
     def confirmed(self, student_id, semester_id):
         with closing(get_connection(self.db_path)) as db:
@@ -410,15 +432,20 @@ class SelectionService:
         chosen = {t.course_id: t.class_id for t in selected}
         result = {}
         with closing(get_connection(self.db_path)) as db:
-            if mode == "formal" and self._settled(db, student_id, semester_id):
+            is_settled = self._settled(db, student_id, semester_id)
+            if mode == "formal" and is_settled:
                 opened = False
+            passed_in_term = rules.passed(db, student_id, semester_id + 1) if is_settled else set()
             for target in classes:
                 if target.semester_id != semester_id:
                     continue
-                if chosen.get(target.course_id) == target.class_id:
+                if is_settled and target.course_id in passed_in_term:
+                    status = "已修完", "本学期已结算，该课程已通过"
+                elif chosen.get(target.course_id) == target.class_id:
                     status = "已选", ""
                 elif not opened:
-                    status = "未开放", "当前学期未开放正式选课"
+                    reason = "当前学期已结算" if is_settled else "当前学期未开放正式选课"
+                    status = "未开放", reason
                 elif mode == "formal" and count_formal_enrolled(db, target.class_id) >= target.capacity:
                     status = "已满", "该教学班暂无剩余名额"
                 else:

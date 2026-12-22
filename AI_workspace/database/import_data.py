@@ -57,7 +57,7 @@ def import_electives(path, db_path=None):
             if len(book.sheetnames) != 1 or book.sheetnames[0] in SHEETS:
                 raise ValueError("请使用完整班表导入，以免只导入首张表")
             rows = book.worksheets[0].values
-            header = [str(v).strip() for v in next(rows, ())]
+            header = [str(v or "").strip() for v in next(rows, ())]
             bad = [h for h in HEADERS[:7] if header.count(h) != 1]
             if bad:
                 raise ValueError("缺失或重复表头 " + "、".join(bad))
@@ -110,7 +110,7 @@ def read_workbook(content):
         tables = {}
         for title, columns in SHEETS.items():
             rows = book[title].values
-            keys = [str(k).strip() for k in next(rows, ())]
+            keys = [str(k or "").strip() for k in next(rows, ())]
             required = columns[:7] if title == "公共课程" else columns
             bad = [k for k in columns if keys.count(k) > 1 or (k in required and k not in keys)]
             if bad:
@@ -130,24 +130,30 @@ def read_workbook(content):
     return tables
 
 
-def import_workbook(path, actor, tables, *, preview=True):
+def import_workbook(path, actor, tables, *, preview=True, strict_benchmark=True):
+    """导入完整教学班工作簿。
+
+    参数 strict_benchmark=False 时，基准数量（如 2196 班、2208 时段）仅作为 warnings 提醒，
+    不阻断微调后的排课文件导入。
+    """
     with closing(get_connection(path)) as db:
         require_admin(db, actor)
         if preview:
             with closing(sqlite3.connect(":memory:")) as snapshot:
                 db.backup(snapshot)
                 snapshot.execute("PRAGMA foreign_keys=ON")
-                return _apply(snapshot, tables)
+                return _apply(snapshot, tables, strict_benchmark=strict_benchmark)
         with db:
             db.execute("BEGIN IMMEDIATE")
             require_admin(db, actor)
-            return _apply(db, tables)
+            return _apply(db, tables, strict_benchmark=strict_benchmark)
 
 
-def _apply(db, tables):
+def _apply(db, tables, strict_benchmark=True):
     added = Counter()
     skipped = Counter()
     errors = []
+    warnings = []
     conflicts = Counter()
     public = {}
     teachers = {}
@@ -232,11 +238,12 @@ def _apply(db, tables):
             added["教学班"] += 1
             added["上课时段"] += len(times)
 
-    _check_totals(tables, classes, counts, plan, public, templates, teachers, errors)
+    target_messages = errors if strict_benchmark else warnings
+    _check_totals(tables, classes, counts, plan, public, templates, teachers, target_messages)
     if errors:
         db.rollback()
         added.clear()
-    return dict(added=added, skipped=skipped, conflicts=conflicts, errors=errors)
+    return dict(added=added, skipped=skipped, conflicts=conflicts, errors=errors, warnings=warnings)
 
 
 def _parse_classes(rows, plan, public, teachers, issue):

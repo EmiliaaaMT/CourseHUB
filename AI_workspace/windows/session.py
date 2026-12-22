@@ -1,4 +1,7 @@
 """把 SQLite 服务适配到现有窗口。"""
+from contextlib import closing
+from config import MIN_PASSWORD_LENGTH
+from database.connection import get_connection
 from database.init_db import init_database
 from services.admin_service import AdminService, SemesterService
 from services.course_service import CourseService
@@ -21,10 +24,38 @@ class Session:
         self.catalog = CourseService(path)
         self.semesters = None
 
-    def register(self, name, account, password):
-        if not name.strip() or not account.strip() or not password.strip():
+    def register(self, name, account, password, confirm_password=None):
+        """学生注册（统一校验必填项、密码长度和确认密码）。"""
+        clean_name = str(name or "").strip()
+        clean_account = str(account or "").strip()
+        raw_password = str(password or "")
+        if not clean_name or not clean_account or not raw_password.strip():
             return False, "请填写姓名、账号和密码。"
-        return self.admin.create_user(account, name, "student", password)
+        if len(raw_password.strip()) < MIN_PASSWORD_LENGTH:
+            return False, f"密码去除首尾空格后长度至少需要 {MIN_PASSWORD_LENGTH} 位。"
+        if confirm_password is not None and raw_password != str(confirm_password):
+            return False, "两次输入的密码不一致。"
+        return self.admin.create_user(clean_account, clean_name, "student", raw_password)
+
+    def change_password(self, old_password, new_password):
+        """修改当前登录账号的密码。"""
+        return LoginService(self.path).change_password(self.account, old_password, new_password)
+
+    def get_passed_records(self, student_id, before_term=None):
+        """查询学生已通过的课程明细列表。"""
+        with closing(get_connection(self.path)) as conn:
+            rows = conn.execute(
+                """
+                SELECT a.semester_id, c.course_id, c.course_name, c.category, c.credits, a.score
+                FROM academic_records a
+                JOIN courses c ON c.course_id = a.course_id
+                WHERE a.student_id = ? AND a.passed = 1
+                  AND (? IS NULL OR a.semester_id < ?)
+                ORDER BY a.semester_id, c.course_id
+                """,
+                (student_id, before_term, before_term),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def authenticate(self, account,password):
         self.semesters = None
@@ -46,12 +77,18 @@ class Session:
         return self.admin.get_progress(student)
 
     def reload(self):
-        users = self.admin.list_users()
-        self.users = {u.username:(u.name,ROLES[u.role],u.get_unit() or u.department) for u in users}
-        self.ids = {u.username:getattr(u,"student_id",u.user_id) for u in users}
-        self.units = {u.username:getattr(u,"class_name",u.department) for u in users}
+        # 学生仅加载本人账号信息，避免把全量教师/管理员账号拉入内存
+        if getattr(self, "student", None):
+            users = self.admin.list_users(keyword=self.account)
+            users = [u for u in users if u.username == self.account]
+        else:
+            users = self.admin.list_users()
+        self.users = {u.username: (u.name, ROLES[u.role], u.get_unit() or u.department) for u in users}
+        self.ids = {u.username: getattr(u, "student_id", u.user_id) for u in users}
+        self.units = {u.username: getattr(u, "class_name", u.department) for u in users}
         self.courses = self.catalog.get_all_courses()
-        by_code = {c.code:c for c in self.courses}
+        self.course_index = {c.code: i for i, c in enumerate(self.courses)}
+        by_code = {c.code: c for c in self.courses}
         for c in self.courses:
             c.prerequisite = c.get_prerequisite_text()
         self.classes = self.catalog.get_courses()
@@ -59,12 +96,12 @@ class Session:
             t.course = by_code[t.course_id]
             t.slots = t.get_slots_tuples()
         terms = self.admin.list_semesters()
-        self.open_term = next((t["semester_id"] for t in terms if t["is_open"]),None)
-        self.windows = {t["semester_id"]:(parse_datetime_text(t["start_time"]),parse_datetime_text(t["end_time"])) for t in terms}
+        self.open_term = next((t["semester_id"] for t in terms if t["is_open"]), None)
+        self.windows = {t["semester_id"]: (parse_datetime_text(t["start_time"]), parse_datetime_text(t["end_time"])) for t in terms}
         if self.student:
             self.audit = self.selector.graduation(self.student)
-            self.credits = [(self.audit["earned"][cat],minimum)
-                            for cat,minimum in CATEGORY_MIN_CREDITS.items()]
+            self.credits = [(self.audit["earned"][cat], minimum)
+                            for cat, minimum in CATEGORY_MIN_CREDITS.items()]
 
     def selection(self, mode, term, *, refresh=False):
         key = mode,term,self.is_open(term)

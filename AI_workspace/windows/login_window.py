@@ -2,6 +2,7 @@
 from PyQt5 import QtWidgets as QtW
 from PyQt5.QtCore import Qt
 
+from config import MIN_PASSWORD_LENGTH, TEAM_MEMBERS
 from ui.generated.ui_login import Ui_LoginWindow
 from .admin_window import AdminWindow
 from .common import button, fit_screen, icon, style
@@ -23,17 +24,26 @@ class RegistrationDialog(QtW.QDialog):
         self.account = QtW.QLineEdit()
         self.password = QtW.QLineEdit()
         self.password.setEchoMode(QtW.QLineEdit.Password)
+        self.password.setPlaceholderText(f"至少 {MIN_PASSWORD_LENGTH} 位")
+        self.confirm_password = QtW.QLineEdit()
+        self.confirm_password.setEchoMode(QtW.QLineEdit.Password)
         self.error = QtW.QLabel()
         self.error.setObjectName("label_error")
         form.addRow("姓名", self.name)
         form.addRow("账号", self.account)
         form.addRow("密码", self.password)
+        form.addRow("确认密码", self.confirm_password)
         form.addRow(self.error)
         self.submit = button("注册并返回登录", self.save, "primary")
         form.addRow(self.submit)
 
     def save(self):
-        ok, message = self.parent().data.register(self.name.text(), self.account.text(), self.password.text())
+        ok, message = self.parent().data.register(
+            self.name.text(),
+            self.account.text(),
+            self.password.text(),
+            self.confirm_password.text(),
+        )
         if not ok:
             self.error.setText(message)
             return
@@ -50,7 +60,8 @@ class LoginWindow(QtW.QWidget, Ui_LoginWindow):
         self.data = data
         self.session = None
         style(self, cover=True)
-        self.team = QtW.QLabel("项目开发团队\n余盛超    1025004021\n王梦硕    1025004046\n邹浩亮    1025004016")
+        team_lines = ["项目开发团队"] + [f"{member_name}    {member_id}" for member_name, member_id in TEAM_MEMBERS]
+        self.team = QtW.QLabel("\n".join(team_lines))
         self.team.setStyleSheet("color: #004581; font-size: 13px; background: rgba(255,255,255,220); padding: 10px; border-radius: 8px;")
         panel = QtW.QVBoxLayout(self.frame_reserve)
         panel.setContentsMargins(0, 0, 0, 0)

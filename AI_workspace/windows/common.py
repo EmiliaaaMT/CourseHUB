@@ -149,10 +149,132 @@ def time_text(section):
 def describe(section):
     course = section.course
     slots = "\n".join(f"{DAYS[d]} {a}–{b} 节    {room}" for d, a, b, room in section.slots)
-    return (f"{course.name}  ·  {section.number} 班\n{course.code}   {course.category}   "
-            f"{course.credits:g} 学分\n\n教师    {section.teacher}\n{slots}\n"
-            f"已选    {section.enrolled} / {section.capacity} 人\n"
-            f"先修    {course.prerequisite or '无'}")
+    lines = [
+        f"{course.name}  ·  {section.number} 班",
+        f"{course.code}   {course.category}   {course.credits:g} 学分",
+        "",
+        f"教师    {section.teacher}",
+    ]
+    if course.department:
+        lines.append(f"学院    {course.department}")
+    lines.append(slots)
+    lines.append(f"已选    {section.enrolled} / {section.capacity} 人")
+    lines.append(f"先修    {course.prerequisite or '无'}")
+    hour_parts = []
+    if course.total_hours > 0:
+        hour_parts.append(f"总 {course.total_hours:g}")
+    if course.theory_hours > 0:
+        hour_parts.append(f"理论 {course.theory_hours:g}")
+    if course.experiment_hours > 0:
+        hour_parts.append(f"实验 {course.experiment_hours:g}")
+    if course.computer_hours > 0:
+        hour_parts.append(f"上机 {course.computer_hours:g}")
+    if course.practice_hours > 0:
+        hour_parts.append(f"实践 {course.practice_hours:g}")
+    if hour_parts:
+        lines.append("学时    " + " / ".join(hour_parts))
+    if course.assessment_type:
+        lines.append(f"考核    {course.assessment_type}")
+    if course.description:
+        lines.append(f"简介    {course.description}")
+    return "\n".join(lines)
+
+
+def sanitize_filename(name):
+    """移除 Windows 文件名中不允许的字符，避免导出失败。"""
+    bad_chars = '\\/:*?"<>|'
+    cleaned = str(name or "").strip()
+    for ch in bad_chars:
+        cleaned = cleaned.replace(ch, "_")
+    return cleaned or "export"
+
+
+def export_schedule_xlsx(parent, sections, default_name):
+    """使用 openpyxl 将当前学期课表导出为 Excel 文件。"""
+    safe_name = sanitize_filename(default_name)
+    filename, _ = QtW.QFileDialog.getSaveFileName(
+        parent, "导出课表", safe_name, "Excel (*.xlsx)"
+    )
+    if not filename:
+        return False, ""
+    if not filename.lower().endswith(".xlsx"):
+        filename += ".xlsx"
+
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "周课表"
+    ws.append(["节次", *DAYS])
+    grid = [["" for _ in range(7)] for _ in range(12)]
+    for section in sections:
+        for day, start_p, end_p, room in section.slots:
+            if not (0 <= day < 7):
+                continue
+            text = f"{section.course.name} ({section.number}班)\n{section.teacher} · {room}"
+            for period in range(max(1, start_p), min(12, end_p) + 1):
+                if grid[period - 1][day]:
+                    grid[period - 1][day] += "\n---\n" + text
+                else:
+                    grid[period - 1][day] = text
+    for period_idx, row in enumerate(grid, start=1):
+        ws.append([f"第{period_idx:02d}节", *row])
+
+    ws_list = wb.create_sheet("课程明细")
+    ws_list.append(["课程编号", "课程名称", "班号", "教师", "学分", "上课时间", "教室"])
+    for section in sections:
+        times = " / ".join(f"{DAYS[d]} {s}-{e}节" for d, s, e, _ in section.slots)
+        rooms = " / ".join(r for _, _, _, r in section.slots)
+        ws_list.append([
+            section.course.code, section.course.name, section.number,
+            section.teacher, section.course.credits, times, rooms,
+        ])
+    try:
+        wb.save(filename)
+    except OSError as exc:
+        return False, f"导出失败（请检查文件是否正被占用）：{exc}"
+    return True, f"课表已导出：{filename}"
+
+
+class ChangePasswordDialog(QtW.QDialog):
+    """三端通用的修改密码弹窗。"""
+
+    def __init__(self, parent, data):
+        super().__init__(parent)
+        self.data = data
+        self.setWindowTitle("修改密码")
+        self.setMinimumWidth(380)
+        form = QtW.QFormLayout(self)
+        form.setContentsMargins(20, 18, 20, 18)
+        form.setSpacing(10)
+        self.old_password = QtW.QLineEdit()
+        self.new_password = QtW.QLineEdit()
+        self.confirm_password = QtW.QLineEdit()
+        for field in (self.old_password, self.new_password, self.confirm_password):
+            field.setEchoMode(QtW.QLineEdit.Password)
+        self.error = QtW.QLabel()
+        self.error.setObjectName("label_error")
+        form.addRow("原密码", self.old_password)
+        form.addRow("新密码", self.new_password)
+        form.addRow("确认新密码", self.confirm_password)
+        form.addRow(self.error)
+        form.addRow(group(button("取消", self.reject), button("保存", self.save, "primary")))
+
+    def save(self):
+        old_pwd = self.old_password.text()
+        new_pwd = self.new_password.text()
+        confirm_pwd = self.confirm_password.text()
+        if not old_pwd or not new_pwd:
+            self.error.setText("请填写原密码和新密码。")
+            return
+        if new_pwd != confirm_pwd:
+            self.error.setText("两次输入的新密码不一致。")
+            return
+        ok, message = self.data.change_password(old_pwd, new_pwd)
+        if not ok:
+            self.error.setText(message)
+            return
+        self.accept()
 
 
 class RoleWindow(QtW.QWidget):
@@ -243,16 +365,66 @@ class RoleWindow(QtW.QWidget):
             getattr(self, f"label_value{i}").setText(str(value))
 
     def feedback(self, message, error=False):
-        self.label_feedback.setStyleSheet("color:#c0392b" if error else "")
+        success_words = ("成功", "已保存", "已更新", "已删除", "已导出", "已开放", "已关闭", "已重置", "已确认")
+        is_success = bool(message and not error and any(word in message for word in success_words))
+        if error:
+            self.label_feedback.setStyleSheet("color:#c0392b; font-weight:bold;")
+        elif is_success:
+            self.label_feedback.setStyleSheet("color:#087963; font-weight:bold;")
+        else:
+            self.label_feedback.setStyleSheet("")
         self.label_feedback.setText(message)
         self.label_feedback.setToolTip(message)
+        if (error or is_success) and self.isVisible():
+            self.show_toast(message, error=error)
+
+    def show_toast(self, message, error=False, duration_ms=2600):
+        """在窗口顶部居中显示醒目的轻量提示条，无需手动点确定。"""
+        if not hasattr(self, "_toast_label"):
+            self._toast_label = QtW.QLabel(self)
+            self._toast_label.setAlignment(Qt.AlignCenter)
+            self._toast_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self._toast_timer = QtC.QTimer(self)
+            self._toast_timer.setSingleShot(True)
+            self._toast_timer.timeout.connect(self._toast_label.hide)
+
+        if error:
+            style_css = (
+                "background:#fdecef; color:#b42336; border:1px solid #f5c2c7;"
+                "border-radius:10px; padding:9px 20px; font-size:14px; font-weight:bold;"
+            )
+        else:
+            style_css = (
+                "background:#def6ed; color:#087963; border:1px solid #9edec4;"
+                "border-radius:10px; padding:9px 20px; font-size:14px; font-weight:bold;"
+            )
+        self._toast_label.setStyleSheet(style_css)
+        self._toast_label.setText(message)
+        self._toast_label.setMaximumWidth(max(220, self.width() - 80))
+        self._toast_label.setMinimumWidth(0)
+        self._toast_label.setWordWrap(True)
+        self._toast_label.adjustSize()
+        x = max(16, (self.width() - self._toast_label.width()) // 2)
+        self._toast_label.move(x, 18)
+        self._toast_label.raise_()
+        self._toast_label.show()
+        self._toast_timer.start(duration_ms)
 
     def show_profile(self):
         setup(self.table_profile, ["项目", "个人信息"], [160, 0])
         for title, value in zip(["姓名", "账号", "身份", "所属单位 / 班级"],
                                 [self.name, self.account, self.identity, self.unit]):
             append(self.table_profile, title, value)
-        self.feedback("请核对个人资料。")
+        if not hasattr(self, "btn_change_password"):
+            self.btn_change_password = button("修改密码", self.open_change_password, "primary")
+            self.page_profile.layout().addWidget(self.btn_change_password, 0, Qt.AlignLeft)
+        self.feedback("请核对个人资料，或点击下方按钮修改密码。")
+
+    def open_change_password(self):
+        dialog = ChangePasswordDialog(self, self.data)
+        if dialog.exec_():
+            self.feedback("密码修改成功，下次登录请使用新密码。")
+        dialog.deleteLater()
 
     def timetable(self, sections):
         table = self.table_schedule

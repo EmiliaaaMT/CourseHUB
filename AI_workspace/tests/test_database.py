@@ -345,7 +345,7 @@ class WorkbookTest(unittest.TestCase):
         self.assertEqual(len(self.s.catalog.get_courses()),2196)
         self.assertEqual(len(self.s.catalog.get_all_courses()),268)
         self.assertEqual(self.s.authenticate("T000","123456"),"teacher")
-        self.s.register("测试","student","123")
+        self.s.register("测试","student","1234")
         self.s.selector.enter_semester("student",1)
         self.assertEqual(len(self.s.selector.get_enrollments("student",1)),9)
         report = import_workbook(self.path,"admin",self.tables,preview=False)
@@ -356,7 +356,7 @@ class WorkbookTest(unittest.TestCase):
 
     def test_eight_terms(self):
         s = self.s
-        self.assertTrue(s.register("测试", "student", "pw")[0])
+        self.assertTrue(s.register("测试", "student", "pw1234")[0])
         report = import_workbook(self.path, "admin", self.tables, preview=False)
         self.assertFalse(report["errors"], report["errors"][:3])
         s.authenticate("admin", "123456")
@@ -404,17 +404,18 @@ class WorkbookTest(unittest.TestCase):
 
     def test_account_collision_after_preview(self):
         self.assertFalse(import_workbook(self.path, "admin", self.tables)["errors"])
-        self.assertTrue(self.s.register("学生", "T000", "pw")[0])
+        self.assertTrue(self.s.register("学生", "T000", "pw1234")[0])
         with self.assertRaises(PermissionError):
             import_workbook(self.path, "T000", self.tables, preview=False)
         result = import_workbook(self.path, "admin", self.tables, preview=False)
         self.assertIn("教师 第2行 T000", result["errors"][0])
         self.assertEqual(result["conflicts"]["教师"], 1)
         self.assertFalse(result["added"])
-        self.assertEqual(self.s.authenticate("T000", "pw"), "student")
+        self.assertEqual(self.s.authenticate("T000", "pw1234"), "student")
         self.assertEqual(len(self.s.courses), 68)
         self.assertFalse(self.s.classes)
-        self.assertEqual(len(self.s.users), 2)
+        self.assertEqual(len(self.s.users), 1)
+        self.assertEqual(len(self.s.admin.list_users()), 2)
 
     def test_conflict_rolls_back(self):
         broken = deepcopy(self.tables)

@@ -1,6 +1,8 @@
 """管理员后台管理服务：用户、课程、学期开放时间、规则参数和数据导入。"""
 from datetime import datetime
+import sqlite3
 
+from config import MIN_PASSWORD_LENGTH
 from database.connection import get_connection
 from database.import_data import import_electives, PUBLIC
 from contextlib import closing, contextmanager
@@ -55,16 +57,18 @@ class AdminService:
         norm_role = normalize_role(role)
         if password is None:
             password = "demo" if norm_role == "student" else STAFF_PASSWORD
-        if not str(password).strip():
-            return False, "密码不能为空。"
+        if len(str(password).strip()) < MIN_PASSWORD_LENGTH:
+            return False, f"密码去除首尾空格后长度至少需要 {MIN_PASSWORD_LENGTH} 位。"
 
         conn = get_connection(self.db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
             dup = conn.execute("SELECT 1 FROM users WHERE username = ? OR user_id = ?", (account, account)).fetchone()
             if norm_role == "admin" and conn.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
+                conn.rollback()
                 return False, "已有管理员账号。"
             if dup:
+                conn.rollback()
                 return False, "账号已存在。"
 
             insert_account(conn, account, real_name, norm_role, password, department,
@@ -79,16 +83,28 @@ class AdminService:
 
     def update_user(self, username, name, department=None, is_active=None, unit_detail=None):
         """修改用户基本信息。返回 (是否成功, 提示信息)。"""
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            return False, "姓名不能为空。"
         conn = get_connection(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM users WHERE username = ?", (str(username).strip(),)).fetchone()
             if not row:
+                conn.rollback()
                 return False, "用户不存在。"
             new_dept = row["department"] if department is None else department
             new_active = row["is_active"] if is_active is None else (1 if is_active else 0)
+            if row["role"] == "admin" and row["is_active"] and not new_active:
+                active_admins = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1"
+                ).fetchone()[0]
+                if active_admins <= 1:
+                    conn.rollback()
+                    return False, "不能停用最后一名启用状态的管理员。"
             conn.execute(
                 "UPDATE users SET name = ?, department = ?, is_active = ?, updated_at = datetime('now', 'localtime') WHERE user_id = ?",
-                (name, new_dept, new_active, row["user_id"]),
+                (clean_name, new_dept, new_active, row["user_id"]),
             )
             if unit_detail is not None:
                 if row["role"] == "student":
@@ -107,8 +123,9 @@ class AdminService:
 
     def reset_password(self, username, new_password):
         """管理员重置指定用户密码。"""
-        if not new_password or len(str(new_password)) < 4:
-            return False, "新密码长度至少需要 4 位。"
+        pwd = str(new_password or "")
+        if len(pwd.strip()) < MIN_PASSWORD_LENGTH:
+            return False, f"新密码去除首尾空格后长度至少需要 {MIN_PASSWORD_LENGTH} 位。"
         conn = get_connection(self.db_path)
         try:
             cur = conn.execute(
@@ -123,22 +140,54 @@ class AdminService:
             conn.close()
 
     def delete_user(self, username):
-        """删除用户（若该教师仍有教学班，会由外键保护并提示）。"""
+        """删除用户（若该教师仍有教学班或为最后一名管理员，会拒绝并提示）。"""
         conn = get_connection(self.db_path)
         try:
-            row = conn.execute("SELECT user_id FROM users WHERE username = ?", (str(username).strip(),)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT user_id, role, is_active FROM users WHERE username = ?",
+                (str(username).strip(),),
+            ).fetchone()
             if not row:
+                conn.rollback()
                 return False, "用户不存在。"
+            if row["role"] == "admin" and row["is_active"]:
+                active_admins = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1"
+                ).fetchone()[0]
+                if active_admins <= 1:
+                    conn.rollback()
+                    return False, "不能删除最后一名启用状态的管理员。"
             conn.execute("DELETE FROM users WHERE user_id = ?", (row["user_id"],))
             conn.commit()
             return True, "用户已删除。"
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return False, "删除失败：该用户仍有关联的教学班数据。"
         except Exception:
             conn.rollback()
-            return False, "删除失败：该用户可能仍有关联的教学班数据。"
+            raise
         finally:
             conn.close()
 
     # ---------------- 课程管理 ----------------
+
+    @staticmethod
+    def _validate_course_numbers(credits, recommended_semester):
+        """校验课程学分和建议修读学期，返回 (学分, 学期, 错误信息)。"""
+        try:
+            credit_val = float(credits)
+        except (TypeError, ValueError):
+            return None, None, "学分必须为数字。"
+        if credit_val < 0 or credit_val != credit_val:
+            return None, None, "学分不能为负数。"
+        try:
+            sem_val = int(recommended_semester)
+        except (TypeError, ValueError):
+            return None, None, "建议修读学期必须为 1–8 的整数。"
+        if sem_val < 1 or sem_val > 8:
+            return None, None, "建议修读学期必须在 1–8 之间。"
+        return credit_val, sem_val, ""
 
     def create_course(self, course_id, course_name, category, credits, recommended_semester=1, prerequisite_ids=None, description=""):
         """新增课程及先修关系。返回 (是否成功, 提示信息)。"""
@@ -146,18 +195,24 @@ class AdminService:
         cname = str(course_name or "").strip()
         if not cid or not cname:
             return False, "请填写课程编号和课程名称。"
+        credit_val, sem_val, err = self._validate_course_numbers(credits, recommended_semester)
+        if err:
+            return False, err
         conn = get_connection(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM courses WHERE course_id = ?", (cid,)).fetchone():
+                conn.rollback()
                 return False, "课程编号已存在。"
             conn.execute(
                 """
                 INSERT INTO courses (course_id, course_name, category, credits, recommended_semester, description)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (cid, cname, normalize_category(category), float(credits), int(recommended_semester), description),
+                (cid, cname, normalize_category(category), credit_val, sem_val, description),
             )
-            if not self._plan(conn,cid,category,recommended_semester,prerequisite_ids):
+            if not self._plan(conn, cid, category, sem_val, prerequisite_ids):
+                conn.rollback()
                 return False, "先修关系不能形成循环"
             if prerequisite_ids:
                 for pre_id in prerequisite_ids:
@@ -176,18 +231,27 @@ class AdminService:
 
     def update_course(self, course_id, course_name, category, credits, recommended_semester, prerequisite_ids=None):
         """修改课程信息（可选同步更新先修关系）。"""
+        cname = str(course_name or "").strip()
+        if not cname:
+            return False, "课程名称不能为空。"
+        credit_val, sem_val, err = self._validate_course_numbers(credits, recommended_semester)
+        if err:
+            return False, err
         conn = get_connection(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             if not conn.execute("SELECT 1 FROM courses WHERE course_id = ?", (course_id,)).fetchone():
+                conn.rollback()
                 return False, "课程不存在。"
             conn.execute(
                 """
                 UPDATE courses SET course_name = ?, category = ?, credits = ?, recommended_semester = ?
                 WHERE course_id = ?
                 """,
-                (course_name, normalize_category(category), float(credits), int(recommended_semester), course_id),
+                (cname, normalize_category(category), credit_val, sem_val, course_id),
             )
-            if not self._plan(conn,course_id,category,recommended_semester,prerequisite_ids):
+            if not self._plan(conn, course_id, category, sem_val, prerequisite_ids):
+                conn.rollback()
                 return False, "先修关系不能形成循环"
             if prerequisite_ids is not None:
                 for old in related(conn,course_id,direct=True) - set(prerequisite_ids):
@@ -200,6 +264,38 @@ class AdminService:
                         )
             conn.commit()
             return True, "课程信息已更新。"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def delete_course(self, course_id):
+        """删除无教学班、无选课记录且无修读记录的课程。"""
+        cid = str(course_id or "").strip()
+        if not cid:
+            return False, "课程编号不能为空。"
+        conn = get_connection(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM courses WHERE course_id = ?", (cid,)).fetchone():
+                conn.rollback()
+                return False, "课程不存在。"
+            if conn.execute("SELECT 1 FROM teaching_classes WHERE course_id = ?", (cid,)).fetchone():
+                conn.rollback()
+                return False, "该课程已有教学班，不能删除。"
+            if conn.execute("SELECT 1 FROM enrollments WHERE course_id = ?", (cid,)).fetchone():
+                conn.rollback()
+                return False, "该课程已有选课记录，不能删除。"
+            if conn.execute("SELECT 1 FROM academic_records WHERE course_id = ?", (cid,)).fetchone():
+                conn.rollback()
+                return False, "该课程已有修读记录，不能删除。"
+            if conn.execute("SELECT 1 FROM prerequisites WHERE prerequisite_id = ?", (cid,)).fetchone():
+                conn.rollback()
+                return False, "该课程是其他课程的先修课程，请先移除先修关系。"
+            conn.execute("DELETE FROM courses WHERE course_id = ?", (cid,))
+            conn.commit()
+            return True, "课程已删除。"
         except Exception:
             conn.rollback()
             raise
@@ -242,16 +338,30 @@ class AdminService:
 
     def set_semester_window(self, semester_id, start_time, end_time):
         """设置指定学期的正式选课起止时间（格式 YYYY-MM-DD HH:MM）。"""
-        start_dt = parse_datetime_text(start_time)
-        end_dt = parse_datetime_text(end_time)
+        if isinstance(semester_id, bool):
+            return False, "学期编号无效。"
+        try:
+            sem_id = int(semester_id)
+        except (TypeError, ValueError):
+            return False, "学期编号无效。"
+        if sem_id < 1 or sem_id > 8:
+            return False, "学期编号必须在 1–8 之间。"
+        try:
+            start_dt = parse_datetime_text(start_time)
+            end_dt = parse_datetime_text(end_time)
+        except ValueError as exc:
+            return False, f"时间格式无效（应为 YYYY-MM-DD HH:MM）：{exc}"
         if start_dt >= end_dt:
             return False, "结束时间必须晚于开始时间。"
         conn = get_connection(self.db_path)
         try:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE semesters SET start_time = ?, end_time = ? WHERE semester_id = ?",
-                (start_dt.strftime("%Y-%m-%d %H:%M"), end_dt.strftime("%Y-%m-%d %H:%M"), int(semester_id)),
+                (start_dt.strftime("%Y-%m-%d %H:%M"), end_dt.strftime("%Y-%m-%d %H:%M"), sem_id),
             )
+            if cur.rowcount == 0:
+                conn.rollback()
+                return False, f"学期 {sem_id} 不存在。"
             conn.commit()
             return True, "选课时间已保存。"
         finally:
@@ -259,7 +369,14 @@ class AdminService:
 
     def open_semester(self, semester_id, start_time=None, end_time=None):
         """开放某个学期的正式选课（同一时间只允许开放一个学期）。"""
-        sem_id = int(semester_id)
+        if isinstance(semester_id, bool):
+            return False, "学期编号无效。"
+        try:
+            sem_id = int(semester_id)
+        except (TypeError, ValueError):
+            return False, "学期编号无效。"
+        if sem_id < 1 or sem_id > 8:
+            return False, "学期编号必须在 1–8 之间。"
         if start_time is not None and end_time is not None:
             ok, msg = self.set_semester_window(sem_id, start_time, end_time)
             if not ok:
@@ -267,10 +384,18 @@ class AdminService:
 
         conn = get_connection(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            exists = conn.execute("SELECT 1 FROM semesters WHERE semester_id = ?", (sem_id,)).fetchone()
+            if not exists:
+                conn.rollback()
+                return False, f"学期 {sem_id} 不存在。"
             conn.execute("UPDATE semesters SET is_open = 0")
             conn.execute("UPDATE semesters SET is_open = 1 WHERE semester_id = ?", (sem_id,))
             conn.commit()
             return True, "已开放第 " + str(sem_id) + " 学期正式选课。"
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -302,19 +427,57 @@ class AdminService:
             conn.close()
 
     def set_rule(self, rule_key, rule_value, description=""):
-        """更新或新增一条系统规则参数。"""
+        """更新或新增一条系统规则参数（对学分类规则做数值校验与交叉检查）。"""
+        text_value = str(rule_value).strip()
+        numeric_rules = (
+            "min_credits_per_semester",
+            "max_credits_per_semester",
+            "graduation_min_credits",
+        )
+        if rule_key in numeric_rules:
+            try:
+                num = float(text_value)
+            except ValueError:
+                return False, "规则值必须为数字。"
+            if num < 0 or (rule_key != "min_credits_per_semester" and num <= 0):
+                return False, "学分规则数值无效。"
+            text_value = f"{num:g}"
+
         conn = get_connection(self.db_path)
         try:
+            if rule_key == "min_credits_per_semester":
+                max_row = conn.execute(
+                    "SELECT rule_value FROM system_rules WHERE rule_key = 'max_credits_per_semester'"
+                ).fetchone()
+                if max_row and float(text_value) > float(max_row[0]):
+                    return False, "每学期最低学分不能高于最高学分。"
+            elif rule_key == "max_credits_per_semester":
+                min_row = conn.execute(
+                    "SELECT rule_value FROM system_rules WHERE rule_key = 'min_credits_per_semester'"
+                ).fetchone()
+                if min_row and float(text_value) < float(min_row[0]):
+                    return False, "每学期最高学分不能低于最低学分。"
+
             exists = conn.execute("SELECT 1 FROM system_rules WHERE rule_key = ?", (rule_key,)).fetchone()
             if exists:
                 conn.execute(
                     "UPDATE system_rules SET rule_value = ? WHERE rule_key = ?",
-                    (str(rule_value), rule_key),
+                    (text_value, rule_key),
                 )
             else:
                 conn.execute(
                     "INSERT INTO system_rules (rule_key, rule_value, description) VALUES (?, ?, ?)",
-                    (rule_key, str(rule_value), description),
+                    (rule_key, text_value, description),
+                )
+            if rule_key == "min_credits_per_semester":
+                conn.execute(
+                    "UPDATE semesters SET min_credits = ? WHERE semester_id BETWEEN 1 AND 6",
+                    (float(text_value),),
+                )
+            elif rule_key == "max_credits_per_semester":
+                conn.execute(
+                    "UPDATE semesters SET max_credits = ?",
+                    (float(text_value),),
                 )
             conn.commit()
             return True, "规则已保存。"
@@ -352,17 +515,28 @@ class AdminService:
             return row[0] if row else 1, passed(db, student)
 
     def set_progress(self, student, term, completed):
-        if term not in range(1,9):
+        if isinstance(term, bool) or term not in range(1, 9):
             raise ValueError("学期须为 1–8")
+        completed_set = set(completed)
         with closing(get_connection(self.db_path)) as db, db:
-            db.execute("INSERT INTO student_terms VALUES (?,?) ON CONFLICT(student_id) DO UPDATE SET current_term=excluded.current_term",(student,term))
-            old = {r[0] for r in db.execute("SELECT course_id FROM academic_records WHERE student_id=? AND passed=1",(student,))}
-            completed = set(completed)
-            for cid in old - completed:
-                db.execute("UPDATE academic_records SET passed=0 WHERE student_id=? AND course_id=?", (student,cid))
-            for cid in completed - old:
-                db.execute("""INSERT INTO academic_records(student_id,course_id,semester_id) VALUES (?,?,?)
-                    ON CONFLICT(student_id,course_id,semester_id) DO UPDATE SET passed=1""",(student,cid,max(1,term-1)))
+            if not db.execute("SELECT 1 FROM students WHERE student_id = ?", (student,)).fetchone():
+                raise ValueError(f"学生不存在：{student}")
+            for cid in sorted(completed_set):
+                if not db.execute("SELECT 1 FROM courses WHERE course_id = ?", (cid,)).fetchone():
+                    raise ValueError(f"课程不存在：{cid}")
+            db.execute(
+                "INSERT INTO student_terms VALUES (?,?) ON CONFLICT(student_id) DO UPDATE SET current_term=excluded.current_term",
+                (student, term),
+            )
+            old = {r[0] for r in db.execute("SELECT course_id FROM academic_records WHERE student_id=? AND passed=1", (student,))}
+            for cid in old - completed_set:
+                db.execute("UPDATE academic_records SET passed=0 WHERE student_id=? AND course_id=?", (student, cid))
+            for cid in completed_set - old:
+                db.execute(
+                    """INSERT INTO academic_records(student_id,course_id,semester_id) VALUES (?,?,?)
+                    ON CONFLICT(student_id,course_id,semester_id) DO UPDATE SET passed=1""",
+                    (student, cid, max(1, term - 1)),
+                )
 
     def relations(self, code, reverse=False, direct=False):
         with closing(get_connection(self.db_path)) as db:
@@ -422,7 +596,7 @@ class SemesterService:
             raise ValueError("请先关闭该学期的选课窗口。")
 
     def advance(self, term):
-        if term not in range(1, 9):
+        if isinstance(term, bool) or term not in range(1, 9):
             raise ValueError("学期须为 1–8。")
         with self.transaction() as db:
             db.execute("UPDATE semesters SET is_open=0 WHERE semester_id=?", (term,))

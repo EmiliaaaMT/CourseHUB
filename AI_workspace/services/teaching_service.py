@@ -48,7 +48,10 @@ class TeachingService:
         if not number:
             return False, "请填写班号。", None
         number = number.zfill(2)
-        cap = int(capacity)
+        try:
+            cap = int(capacity)
+        except (TypeError, ValueError):
+            return False, "人数上限必须为正整数。", None
         if cap < 1:
             return False, "人数上限必须大于 0。", None
         ok, msg = self._validate_slots(slots)
@@ -97,10 +100,15 @@ class TeachingService:
     def update_teaching_class(self, class_id, class_number, capacity, slots):
         """修改教学班的班号、容量和上课时段。返回 (是否成功, 提示信息)。"""
         number = str(class_number or "").strip()
-        if not number or int(capacity) < 1:
+        if not number:
+            return False, "班号不能为空，容量须为正数"
+        try:
+            cap = int(capacity)
+        except (TypeError, ValueError):
+            return False, "人数上限必须为正整数。"
+        if cap < 1:
             return False, "班号不能为空，容量须为正数"
         number = number.zfill(2)
-        cap = int(capacity)
         ok, msg = self._validate_slots(slots)
         if not ok:
             return False, msg
@@ -129,9 +137,14 @@ class TeachingService:
             reason = check_teaching_slots(conn, row["teacher_id"], row["semester_id"], slots, class_id)
             if reason:
                 return False, reason
+            course_row = conn.execute(
+                "SELECT course_name FROM courses WHERE course_id = ?",
+                (row["course_id"],),
+            ).fetchone()
+            new_class_name = (course_row["course_name"] + number + "班") if course_row else row["class_name"]
             conn.execute(
-                "UPDATE teaching_classes SET class_number = ?, capacity = ? WHERE class_id = ?",
-                (number, cap, class_id),
+                "UPDATE teaching_classes SET class_number = ?, class_name = ?, capacity = ? WHERE class_id = ?",
+                (number, new_class_name, cap, class_id),
             )
             conn.execute("DELETE FROM schedules WHERE class_id = ?", (class_id,))
             self._save_slots(conn, class_id, slots)
@@ -147,11 +160,14 @@ class TeachingService:
         """删除尚无正式选课学生的教学班。返回 (是否成功, 提示信息)。"""
         conn = get_connection(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT 1 FROM teaching_classes WHERE class_id = ?", (class_id,)).fetchone()
             if not row:
+                conn.rollback()
                 return False, "教学班不存在。"
             enrolled = count_formal_enrolled(conn, class_id)
             if enrolled > 0:
+                conn.rollback()
                 return False, "已有学生正式选择该教学班，不能删除。"
             conn.execute("DELETE FROM teaching_classes WHERE class_id = ?", (class_id,))
             conn.commit()
