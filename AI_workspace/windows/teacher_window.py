@@ -4,8 +4,8 @@ from functools import partial
 from PyQt5 import QtWidgets as QtW
 
 from ui.generated.ui_teacher import Ui_TeacherWindow
-from .common import RoleWindow, append, button, group, setup, time_text
-from .demo import DAYS, Section
+from .common import RoleWindow, append, button, fit_screen, group, setup, time_text
+from .constants import DAYS
 
 
 class ClassDialog(QtW.QDialog):
@@ -16,12 +16,13 @@ class ClassDialog(QtW.QDialog):
         self.setWindowTitle("修改教学班" if section else "新建教学班")
         self.setMinimumWidth(540)
         layout = QtW.QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(8)
+        fit_screen(self, 610, 430)
         form = QtW.QFormLayout()
         self.course = QtW.QComboBox()
         for c in parent.data.courses:
-            self.course.addItem(c.name, c)
+            self.course.addItem(f"{c.name} · {c.code}", c)
         self.number = QtW.QLineEdit("01")
         self.capacity = QtW.QSpinBox()
         self.capacity.setRange(1, 999)
@@ -38,8 +39,15 @@ class ClassDialog(QtW.QDialog):
         layout.addLayout(form)
         layout.addWidget(QtW.QLabel("每周上课时间和地点"))
         self.rows = []
-        self.times = QtW.QVBoxLayout()
-        layout.addLayout(self.times)
+        slots = QtW.QWidget()
+        self.times = QtW.QVBoxLayout(slots)
+        self.times.setContentsMargins(0, 0, 0, 0)
+        self.times.setSizeConstraint(QtW.QLayout.SetMinAndMaxSize)
+        self.slot_scroll = QtW.QScrollArea()
+        self.slot_scroll.setWidgetResizable(True)
+        self.slot_scroll.setFrameShape(QtW.QFrame.NoFrame)
+        self.slot_scroll.setWidget(slots)
+        layout.addWidget(self.slot_scroll, 1)
         for slot in section.slots if section else [(0, 1, 2, "")]:
             self.add_slot(*slot)
         layout.addWidget(button("＋ 添加时段", lambda: self.add_slot(0, 1, 2, "")))
@@ -63,6 +71,7 @@ class ClassDialog(QtW.QDialog):
         row = (container, weekday, first, last, location)
         self.rows.append(row)
         self.times.addWidget(container)
+        self.slot_scroll.ensureWidgetVisible(container)
 
     def remove_slot(self, row):
         if len(self.rows) > 1:
@@ -89,7 +98,7 @@ class TeacherWindow(RoleWindow, Ui_TeacherWindow):
         self.go("classes")
 
     def summary(self):
-        self.sections = [s for s in self.data.classes if s.teacher == self.name and s.term == self.term]
+        self.sections = [s for s in self.data.classes if s.term == self.term and s.teacher_id == self.data.teacher_id]
         self.stats(("授课课程", f"{len({s.course.code for s in self.sections})} 门"),
                    ("教学班", f"{len(self.sections)} 个"),
                    ("选课人次", sum(s.enrolled for s in self.sections)))
@@ -108,16 +117,19 @@ class TeacherWindow(RoleWindow, Ui_TeacherWindow):
         self.feedback("可添加多个每周授课时段。" if self.sections else "本学期暂无教学班。")
 
     def edit(self, section):
+        if section is None:
+            self.data.reload()  # 包含管理员在登录后导入的课程
         dialog = ClassDialog(self, section)
         if dialog.exec_():
-            if section is None:
-                section = Section(dialog.course.currentData(), "", self.name, self.term, [])
-                self.data.classes.append(section)
-            section.number = dialog.number.text().strip()
-            section.capacity = dialog.capacity.value()
-            section.slots = dialog.slots
+            args = dialog.number.text().strip(),dialog.capacity.value(),dialog.slots
+            if section:
+                ok,msg = self.data.teaching.update_teaching_class(section.class_id,*args)
+            else:
+                ok,msg,_ = self.data.teaching.create_teaching_class(
+                    dialog.course.currentData().code,self.data.teacher_id,self.term,*args)
+            self.data.reload()
             self.refresh()
-            self.feedback("教学班已更新，仅保留在本次演示中。")
+            self.feedback(msg,not ok)
         dialog.deleteLater()
 
     def show_schedule(self):

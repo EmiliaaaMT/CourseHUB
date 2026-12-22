@@ -185,3 +185,69 @@ CREATE TABLE IF NOT EXISTS system_rules (
     rule_value  TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT ''
 );
+
+-- 专业课沿用 plan_courses，公共课程来源独立保存
+CREATE TABLE IF NOT EXISTS public_sources (
+    course_id TEXT PRIMARY KEY REFERENCES courses(course_id) ON DELETE CASCADE,
+    classification TEXT NOT NULL, basis TEXT, source_row INTEGER
+);
+CREATE TABLE IF NOT EXISTS student_terms (
+    student_id TEXT PRIMARY KEY REFERENCES students(student_id) ON DELETE CASCADE,
+    current_term INTEGER NOT NULL REFERENCES semesters(semester_id)
+);
+CREATE TABLE IF NOT EXISTS seed_versions (version TEXT PRIMARY KEY);
+
+CREATE TABLE IF NOT EXISTS concurrent_allowed (
+    course_id TEXT NOT NULL, prerequisite_id TEXT NOT NULL,
+    PRIMARY KEY(course_id,prerequisite_id),
+    FOREIGN KEY(course_id,prerequisite_id) REFERENCES prerequisites(course_id,prerequisite_id) ON DELETE CASCADE
+);
+
+-- 管理员移除后重新添加该先修要求时仍允许同修。
+CREATE TRIGGER IF NOT EXISTS physics_concurrent AFTER INSERT ON prerequisites
+WHEN NEW.course_id='10153113042' AND NEW.prerequisite_id='10153121060'
+BEGIN
+    INSERT OR IGNORE INTO concurrent_allowed VALUES(NEW.course_id, NEW.prerequisite_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS engineering_concurrent AFTER INSERT ON prerequisites
+WHEN NEW.course_id='10104112033' AND NEW.prerequisite_id='10105111002'
+BEGIN
+    INSERT OR IGNORE INTO concurrent_allowed VALUES(NEW.course_id, NEW.prerequisite_id);
+END;
+
+-- 正式选课仍逐门生效。确认表示学生已核对整学期学分。
+CREATE TABLE IF NOT EXISTS semester_confirmations (
+    student_id TEXT NOT NULL REFERENCES students(student_id) ON DELETE CASCADE,
+    semester_id INTEGER NOT NULL REFERENCES semesters(semester_id),
+    confirmed_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    PRIMARY KEY(student_id,semester_id)
+);
+CREATE TRIGGER IF NOT EXISTS confirm_on_select AFTER INSERT ON enrollments
+WHEN NEW.mode='formal'
+BEGIN
+    DELETE FROM semester_confirmations WHERE student_id=NEW.student_id AND semester_id=NEW.semester_id;
+END;
+CREATE TRIGGER IF NOT EXISTS confirm_on_drop AFTER UPDATE OF status ON enrollments
+WHEN OLD.mode='formal' AND NEW.status<>OLD.status
+BEGIN
+    DELETE FROM semester_confirmations WHERE student_id=OLD.student_id AND semester_id=OLD.semester_id;
+END;
+CREATE TRIGGER IF NOT EXISTS confirm_on_delete AFTER DELETE ON enrollments
+WHEN OLD.mode='formal'
+BEGIN
+    DELETE FROM semester_confirmations WHERE student_id=OLD.student_id AND semester_id=OLD.semester_id;
+END;
+
+-- 只有本轮自助注册或由管理员新建的学生参与演示，旧库学生不自动加入。
+CREATE TABLE IF NOT EXISTS demo_students (
+    student_id TEXT PRIMARY KEY REFERENCES students(student_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS semester_results (
+    student_id TEXT NOT NULL REFERENCES demo_students(student_id) ON DELETE CASCADE,
+    semester_id INTEGER NOT NULL REFERENCES semesters(semester_id),
+    settled INTEGER NOT NULL CHECK (settled IN (0,1)),
+    credits REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(student_id, semester_id)
+);

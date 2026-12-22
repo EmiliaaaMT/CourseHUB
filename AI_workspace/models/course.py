@@ -1,26 +1,8 @@
 """课程类和培养方案学分常量。"""
 
-# 六大课程类别（与前端和 AGENTS.md 6.1 保持一致）
-COURSE_CATEGORIES = (
-    "通识必修",
-    "通识选修",
-    "学科基础",
-    "专业必修",
-    "专业选修",
-    "个性课程",
-)
+from config import CATEGORY_MIN_CREDITS, GRADUATION_MIN_CREDITS
 
-# 各类课程最低学分要求，合计 143 学分
-CATEGORY_MIN_CREDITS = {
-    "通识必修": 38.0,
-    "通识选修": 9.0,
-    "学科基础": 22.5,
-    "专业必修": 44.0,
-    "专业选修": 23.5,
-    "个性课程": 6.0,
-}
-
-GRADUATION_MIN_CREDITS = 143.0
+COURSE_CATEGORIES = tuple(CATEGORY_MIN_CREDITS)
 
 # 兼容带"课程"二字的写法
 CATEGORY_ALIASES = {
@@ -88,7 +70,7 @@ class Course:
         else:
             self.prerequisites = list(prerequisites)
 
-        # 下面几个同名属性用于兼容前端 demo.py 的字段名
+        # 下面几个同名属性用于兼容窗口 的字段名
         self.code = self.course_id
         self.name = self.course_name
         self.term = self.recommended_semester

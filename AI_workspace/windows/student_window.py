@@ -2,16 +2,20 @@
 from functools import partial
 
 from PyQt5 import QtWidgets as QtW
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QSize, QTimer
 
 from ui.generated.ui_student import Ui_StudentWindow
 from .common import RoleWindow, append, button, describe, group, icon, setup, tag, time_text
-from .demo import CATEGORIES, DAYS, PROGRESS, TERMS
+from .constants import CATEGORIES, DAYS, TERMS
+from services.credit_service import calculate_credits
+from models.course import CATEGORY_MIN_CREDITS
+from config import GRADUATION_MIN_CREDITS
 
+# 课程分类图标配色：绀青蓝深浅 + 谷黄点缀，跟随校色。
 COLORS = [
-    ("code", "#3566d8", "#eaf0ff"), ("globe", "#098673", "#dbf6ef"),
-    ("math", "#7754ce", "#f1ebff"), ("mountain", "#bd7119", "#fff1da"),
-    ("map", "#1685a4", "#e1f6fc"), ("layers", "#c15476", "#ffe8f0"),
+    ("code", "#00489b", "#e8f0fa"), ("globe", "#1f5fa8", "#dbe9f8"),
+    ("math", "#3a72b8", "#e3eefb"), ("mountain", "#c9971a", "#fff4d6"),
+    ("map", "#2f6fbf", "#dbe9f8"), ("layers", "#00489b", "#e8f0fa"),
 ]
 
 
@@ -60,41 +64,104 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         self.btn_reset.clicked.connect(self.reset)
         self.btn_preview.clicked.connect(lambda: self.go("schedule"))
         self.table_schedule.itemClicked.connect(self.schedule_details)
-        for table in (self.table_courses, self.table_selected):
-            table.cellClicked.connect(self.details)
+        self.table_selected.cellClicked.connect(self.details)
+        self.table_courses.itemClicked.connect(self.course_details)
+        self.credit_filter = QtW.QComboBox()
+        self.credit_filter.addItems(["全部学分"]+[f"{v:g}" for v in sorted({c.credits for c in data.courses})])
+        self.layout_filters.insertWidget(3,self.credit_filter)
+        self.credit_filter.currentIndexChanged.connect(self.show_courses)
+        self.confirm_button = button("核对学分",self.confirm_credits)
+        self.layout_picked.addWidget(self.confirm_button)
+        self.pending_button = button("待修",self.show_pending)
+        self.collapsed = set()
+        actions = QtW.QHBoxLayout()
+        self.btn_refresh = button("刷新", self.refresh)
+        actions.addWidget(self.pending_button)
+        actions.addWidget(self.btn_refresh)
+        actions.addStretch()
+        actions.addWidget(button("全部展开", self.table_courses.expandAll))
+        actions.addWidget(button("全部折叠", self.table_courses.collapseAll))
+        self.layout_coursesPage.insertLayout(1, actions)
+        self.full_audit = QtW.QCheckBox("毕业审核（全部已通过课程）")
+        self.full_audit.toggled.connect(self.show_credits)
+        self.layout_creditsPage.insertWidget(0, self.full_audit)
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.timeout.connect(self.refresh_if_active)
+        self.refresh_timer.start(20000)
         self.go("courses")
+
+    def refresh_if_active(self):
+        if (self.isVisible() and self.stack.currentWidget() is self.page_courses
+                and self.mode == "正式选课" and not QtW.QApplication.activeModalWidget()
+                and self.data.entered == (self.mode, self.term, True)):
+            self.refresh()
+
+    def confirm_credits(self):
+        if self.mode=="正式选课":
+            ok,msg = self.data.selector.confirm_semester(self.data.student,self.term)
+            self.refresh()
+            self.feedback(msg,not ok)
+            return
+        ok,msg = self.data.selector.check_minimum(self.data.student,self.term,self.mode)
+        self.feedback(("学分符合要求。" if ok else "未达最低要求。")+msg,not ok)
+
+    def show_pending(self):
+        QtW.QMessageBox.information(self,"本学期待修",chr(10).join(self.data.pending.values()) or "无待修课程")
 
     def column_widths(self):
         if self.width() < 1070:
             return [0, 68, 52, 93, 90, 92, 70]
         return [0, 84, 59, 120, 97, 101, 90]
 
+    def tree_column_widths(self):
+        if self.width() < 1070:
+            return [0, 112, 72, 44, 82, 76, 76]
+        return [0, 150, 90, 56, 98, 92, 90]
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.edit_query.setPlaceholderText("课程名、编号或教师" if self.width() < 1010 else "搜索课程名、编号或教师")
-        for table in (self.table_courses, self.table_selected):
-            if table.columnCount():
-                for i, width in enumerate(self.column_widths()):
-                    if width:
-                        table.setColumnWidth(i, width)
+        for i, width in enumerate(self.column_widths()):
+            if width:
+                self.table_selected.setColumnWidth(i, width)
+        for i, width in enumerate(self.tree_column_widths()):
+            if width:
+                self.table_courses.setColumnWidth(i, width)
 
     @property
     def mode(self):
         return self.combo_mode.currentText()
 
     def summary(self):
-        self.picked = self.data.selection(self.mode, self.term)
-        credits = sum(s.course.credits for s in self.picked)
+        self.picked = self.data.selection(self.mode, self.term, refresh=self.stack.currentWidget() is self.page_courses)
+        options = ["全部学分"] + [f"{v:g}" for v in sorted({c.credits for c in self.data.courses})]
+        combo = self.credit_filter
+        if options != [combo.itemText(i) for i in range(combo.count())]:
+            previous = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(options)
+            combo.setCurrentText(previous)
+            combo.blockSignals(False)
+        formal = self.mode=="正式选课"
+        confirmed = formal and self.data.selector.confirmed(self.data.student,self.term)
+        self.confirm_button.setText(("已确认" if confirmed else "确认正式课表") if formal else "核对学分")
+        self.confirm_button.setEnabled(not confirmed)
+        self.pending_button.setText(f"待修 {len(self.data.pending)}")
+        credits = calculate_credits(self.picked)
         self.stats(("本学期已选", f"{len(self.picked)} 门"), ("已选学分", f"{credits:g}"),
                    ("正式选课", "开放中" if self.data.is_open(self.term) else "未开放"))
 
     def reset(self):
+        self.credit_filter.setCurrentIndex(0)
         self.edit_query.clear()
         for combo in (self.combo_category, self.combo_day, self.combo_status):
             combo.setCurrentIndex(0)
 
     def matches(self, section):
         course = section.course
+        if self.credit_filter.currentIndex() and course.credits != float(self.credit_filter.currentText()):
+            return False
         query = self.edit_query.text().strip().casefold()
         if query not in (course.name + course.code + section.teacher).casefold():
             return False
@@ -104,12 +171,90 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         if day >= 0 and all(s[0] != day for s in section.slots):
             return False
         state = self.data.availability(section, self.mode)
-        status = state if state in ("可选", "已选") else "不可选"
+        status = {"已选": "已选", "可选": "可选", "已选其他班": "可选"}.get(state, "不可选")
         return not self.combo_status.currentIndex() or status == self.combo_status.currentText()
 
     def show_courses(self):
-        self.list_classes(self.table_courses, [s for s in self.data.classes
-                                             if s.term == self.term and self.matches(s)])
+        sections = [s for s in self.data.classes
+                    if s.term == self.term and self.matches(s)]
+        self.list_course_tree(sections)
+
+    def list_course_tree(self, sections):
+        """自主选课：按课程分组的两级树，一级课程、二级教学班。"""
+        tree = self.table_courses
+        groups = {}
+        for section in sections:
+            groups.setdefault(section.course.code, []).append(section)
+        # Qt 的批量展开/折叠不保证逐个发送节点信号。
+        for i in range(tree.topLevelItemCount()):
+            node = tree.topLevelItem(i)
+            if node.isExpanded():
+                self.collapsed.discard(node.text(1))
+            else:
+                self.collapsed.add(node.text(1))
+        scroll = tree.verticalScrollBar()
+        position = scroll.value()
+        tree.clear()
+        header = tree.header()
+        header.setMinimumSectionSize(44)
+        for i, width in enumerate(self.tree_column_widths()):
+            if width:
+                tree.setColumnWidth(i, width)
+            header.setSectionResizeMode(i, header.Stretch if not width else header.Interactive)
+        tree.setIndentation(16)
+        self.visible_classes = sections
+        for classes in groups.values():
+            course = classes[0].course
+            parent = QtW.QTreeWidgetItem(tree)
+            parent.setText(0, course.name)
+            parent.setText(1, course.code)
+            parent.setText(2, course.category)
+            parent.setText(3, f"{course.credits:g}")
+            parent.setText(4, f"{len(classes)} 个教学班")
+            parent.setData(0, Qt.UserRole, None)
+            name, color, _ = COLORS[self.data.courses.index(course) % len(COLORS)]
+            parent.setIcon(0, icon(name, color))
+            font = parent.font(0)
+            font.setBold(True)
+            parent.setFont(0, font)
+            parent.setSizeHint(0, QSize(0, 44))
+            parent.setExpanded(course.code not in self.collapsed)
+            for section in classes:
+                status, action = self.controls(section)
+                child = QtW.QTreeWidgetItem(parent)
+                child.setText(0, f"{section.teacher}  {section.number} 班")
+                child.setText(1, time_text(section))
+                child.setText(4, f"{section.enrolled} / {section.capacity}")
+                child.setData(0, Qt.UserRole, section)
+                child.setSizeHint(0, QSize(0, max(56, len(section.slots) * 22 + 10)))
+                tree.setItemWidget(child, 5, status)
+                tree.setItemWidget(child, 6, group(action))
+        tree.doItemsLayout()
+        scroll.setValue(position)
+        if sections:
+            self.feedback(f"共 {len(groups)} 门课程 / {len(sections)} 个教学班    ·    点击教学班查看详情和先修要求")
+        else:
+            self.feedback("未找到匹配课程，请重置筛选条件或切换学期。")
+
+    def controls(self, section):
+        state = self.data.availability(section, self.mode)
+        chosen = state == "已选"
+        if state == "可选":
+            status = tag(state, "#087963", "#def6ed")
+        elif chosen:
+            status = tag(state)
+        else:
+            status = tag(state, "#ac5512", "#fff1df")
+        if state == "已选其他班":
+            action = button("换班", partial(self.change, section, False))
+        elif chosen or state == "可选":
+            action_text = "预选" if self.mode == "模拟选课" else "选课"
+            action = button("退选" if chosen else action_text,
+                            partial(self.change, section, chosen),
+                            "danger" if chosen else "primary")
+        else:
+            action = button("原因", partial(self.info, section))
+        return status, action
 
     def show_selected(self):
         self.list_classes(self.table_selected, self.picked)
@@ -121,20 +266,7 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         table.horizontalHeaderItem(0).setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         table.horizontalHeaderItem(0).setText("   课程信息")
         for section in sections:
-            state = self.data.availability(section, self.mode)
-            chosen = state == "已选"
-            if state == "可选":
-                status = tag(state, "#087963", "#def6ed")
-            elif chosen:
-                status = tag(state)
-            else:
-                status = tag(state, "#ac5512", "#fff1df")
-            if chosen or state == "可选":
-                action_text = "预选" if self.mode == "模拟选课" else "选课"
-                action = button("退选" if chosen else action_text, partial(self.change, section, chosen),
-                                "danger" if chosen else "primary")
-            else:
-                action = button("原因", partial(self.info, section))
+            status, action = self.controls(section)
             append(table, course_cell(section, self.data.courses.index(section.course)),
                    section.teacher, f"{section.course.credits:g}", time_text(section),
                    f"{section.enrolled} / {section.capacity}", status, group(action))
@@ -142,8 +274,6 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
                 table.setRowHeight(table.rowCount()-1, len(section.slots)*22+10)
         if sections:
             self.feedback(f"共 {len(sections)} 个教学班    ·    点击课程查看详情和先修要求")
-        elif table is self.table_courses:
-            self.feedback("未找到匹配课程，请重置筛选条件或切换学期。")
         else:
             self.feedback("本学期暂无已选课程，可前往自主选课添加。")
 
@@ -151,12 +281,15 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         if column != 6:
             self.info(self.visible_classes[row])
 
+    def course_details(self, item, column):
+        """树形节点点击：仅教学班节点弹详情，课程节点与操作列不弹。"""
+        section = item.data(0, Qt.UserRole)
+        if section is not None and column != 6:
+            self.info(section)
+
     def info(self, section):
         state = self.data.availability(section, self.mode)
-        reason = {"缺少先修": f"尚未通过《{section.course.prerequisite}》。",
-                  "已选其他班": "请先退选同一课程的其他教学班。",
-                  "未开放": "当前学期未开放正式选课，可切换到模拟选课。",
-                  "已满": "该教学班暂无剩余名额。"}.get(state, "")
+        reason = self.data.states[section.class_id][1]
         QtW.QMessageBox.information(self, "课程详情",
                                    describe(section) + f"\n\n选课状态    {state}\n{reason}")
 
@@ -178,20 +311,29 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         setup(self.table_plan, ["课程名称", "类别", "学分", "建议学期", "先修课程"], [0, 100, 66, 110, 0])
         term = self.combo_plan.currentIndex()
         for c in sorted(self.data.courses, key=lambda c: c.term):
+            if c.category in ("通识选修","个性课程"):
+                continue
             if not term or term == c.term:
                 append(self.table_plan, c.name, c.category, f"{c.credits:g}", f"第 {c.term} 学期",
                        c.prerequisite or "无")
-        self.feedback(f"培养方案示例  ·  共 {self.table_plan.rowCount()} 门课程")
+        self.feedback(f"专业培养方案  ·  共 {self.table_plan.rowCount()} 门课程")
 
     def show_credits(self):
         setup(self.table_credits, ["类别", "已获得", "要求", "剩余", "进度", "完成度"],
               [126, 90, 90, 90, 0, 95], 51)
-        for category, (earned, target) in zip(CATEGORIES, PROGRESS):
+        full = self.full_audit.isChecked()
+        result = self.data.selector.graduation(self.data.student, None if full else self.term)
+        for category in CATEGORIES:
+            earned = result["earned"][category]
+            target = CATEGORY_MIN_CREDITS[category]
             bar = QtW.QProgressBar()
             bar.setFixedHeight(10)
             bar.setTextVisible(False)
-            bar.setValue(round(100 * earned / target))
-            append(self.table_credits, category, earned, target, target-earned, group(bar),
+            bar.setValue(min(100,round(100 * earned / target)))
+            append(self.table_credits, category, earned, target, max(0,target-earned), group(bar),
                    f"{earned / target:.1%}")
-        self.label_credits.setText("学业进度    79.5 / 143 学分")
-        self.feedback("已获得学分为示例修读记录，不计入本次预选。")
+        total = result["total"]
+        scope = "全部已通过" if full else f"第 {self.term} 学期开始前"
+        self.label_credits.setText(f"{scope}    {total:g} / {GRADUATION_MIN_CREDITS:g} 学分")
+        self.feedback("已满足毕业要求" if result["eligible"] else
+                      f"尚未达到毕业要求，未通过必修课 {len(result['missing'])} 门。仅统计已通过课程。")

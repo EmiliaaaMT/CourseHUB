@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import secrets
 
+from database.init_db import DEFAULT_PLAN_ID
 from database.connection import get_connection
 from models.admin import Administrator
 from models.student import Student
@@ -24,6 +25,42 @@ def verify_password(password, stored_hash):
     salt, old_digest = stored_hash.split("$", 1)
     new_digest = hashlib.sha256((salt + str(password)).encode("utf-8")).hexdigest()
     return hmac.compare_digest(new_digest, old_digest)
+
+
+STAFF_PASSWORD = "123456"
+
+
+def insert_account(conn, account, real_name, norm_role, password, department="",
+                   unit_detail="", grade="", is_team_member=False):
+    """在调用方事务内创建完整的账号与角色记录。"""
+    dept = department or ("教务处" if norm_role == "admin" else "资源与环境工程学院")
+    conn.execute(
+        "INSERT INTO users (user_id, username, password_hash, name, role, department) VALUES (?, ?, ?, ?, ?, ?)",
+        (account, account, hash_password(password), real_name, norm_role, dept),
+    )
+    if norm_role == "student":
+        conn.execute(
+            "INSERT INTO students (student_id, user_id, major, class_name, grade, plan_id, is_team_member) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (account, account, "地理信息科学", unit_detail, grade, DEFAULT_PLAN_ID, 1 if is_team_member else 0),
+        )
+        conn.execute("INSERT INTO student_terms VALUES (?,1)", (account,))
+        conn.execute("INSERT INTO demo_students VALUES (?)", (account,))
+    elif norm_role == "teacher":
+        conn.execute(
+            "INSERT INTO teachers (teacher_id, user_id, department, title) VALUES (?, ?, ?, ?)",
+            (account, account, unit_detail or dept, ""),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO administrators (admin_id, user_id, department, position) VALUES (?, ?, ?, ?)",
+            (account, account, unit_detail or dept, "教务管理员"),
+        )
+
+
+def require_admin(db, actor):
+    if not db.execute("""SELECT 1 FROM users JOIN administrators USING(user_id)
+            WHERE user_id=? AND role='admin' AND is_active=1""", (actor,)).fetchone():
+        raise PermissionError("请使用有效管理员账号登录。")
 
 
 def build_user_object(conn, row):

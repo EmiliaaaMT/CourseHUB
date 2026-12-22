@@ -1,13 +1,19 @@
-"""管理员页面。用户和课程的编辑仅影响演示数据。"""
+"""管理员页面。维护用户、课程和选课窗口。"""
 from datetime import datetime
+from contextlib import closing
+from io import BytesIO
+from itertools import islice
+import sqlite3
 from functools import partial
 from pathlib import Path
 
 from PyQt5 import QtWidgets as QtW
+from PyQt5.QtCore import Qt
 
+from database.import_data import HEADERS, SHEETS, read_workbook, import_workbook
 from ui.generated.ui_admin import Ui_AdminWindow
-from .common import RoleWindow, append, button, group, icon, setup, tag
-from .demo import ACCOUNTS, CATEGORIES, ROLES, TERMS, Course
+from .common import RoleWindow, append, button, fit_screen, group, icon, setup, tag
+from .constants import CATEGORIES, ROLES, TERMS
 
 
 class RecordDialog(QtW.QDialog):
@@ -18,8 +24,8 @@ class RecordDialog(QtW.QDialog):
         self.setWindowTitle(title)
         self.setMinimumWidth(420)
         form = QtW.QFormLayout(self)
-        form.setContentsMargins(24, 24, 24, 24)
-        form.setSpacing(12)
+        form.setContentsMargins(14, 12, 14, 12)
+        form.setSpacing(6)
         self.inputs = []
         for (name, options), value in zip(fields, values):
             if options:
@@ -39,7 +45,8 @@ class RecordDialog(QtW.QDialog):
         self.error = QtW.QLabel()
         self.error.setObjectName("label_error")
         form.addRow(self.error)
-        form.addRow(group(button("取消", self.reject), button("保存", self.save, "primary")))
+        self.actions = group(button("取消", self.reject), button("保存", self.save, "primary"))
+        form.addRow(self.actions)
 
     def save(self):
         self.values = []
@@ -57,12 +64,142 @@ class RecordDialog(QtW.QDialog):
         self.accept()
 
 
+class SettlementDialog(QtW.QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.data = parent.data
+        self.term = parent.term
+        self.service = self.data.semesters
+        self.setWindowTitle(TERMS[self.term-1] + " · 结算与加课")
+        fit_screen(self, 760, 495)
+        layout = QtW.QVBoxLayout(self)
+        layout.setContentsMargins(22, 22, 22, 22)
+        layout.addWidget(QtW.QLabel("结算结果按学生分别保存。选中待处理学生，加课后点击“重新结算”。"))
+        self.table = QtW.QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["学生", "正式学分", "状态", "说明"])
+        self.table.setColumnWidth(0, 185)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setSelectionBehavior(QtW.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtW.QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QtW.QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().hide()
+        layout.addWidget(self.table)
+        self.selected = QtW.QLabel()
+        self.selected.setWordWrap(True)
+        self.selected.setMaximumHeight(58)
+        layout.addWidget(self.selected)
+        self.search = QtW.QLineEdit()
+        self.search.setPlaceholderText("按课程、编号或教师筛选本学期教学班")
+        self.choices = QtW.QComboBox()
+        self.choices.setSizeAdjustPolicy(QtW.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        layout.addWidget(self.search)
+        layout.addWidget(self.choices)
+        self.notice = QtW.QLabel()
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+        actions = QtW.QHBoxLayout()
+        self.add_btn = button("加入正式课表", self.add)
+        self.retry_btn = button("重新结算", self.retry, "primary")
+        actions.addWidget(self.add_btn)
+        actions.addWidget(self.retry_btn)
+        actions.addStretch()
+        actions.addWidget(button("关闭", self.accept))
+        layout.addLayout(actions)
+        self.table.itemSelectionChanged.connect(self.choose)
+        self.search.textChanged.connect(self.filter)
+        self.refresh()
+
+    def refresh(self, keep=None):
+        self.rows = self.service.roster(self.term)
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        current = 0
+        for i, row in enumerate(self.rows):
+            sid = row["student_id"]
+            state = {None:"未结算", 0:"待处理", 1:"已结算"}[row["settled"]]
+            if sid == keep:
+                current = i
+            self.table.insertRow(i)
+            for j, text in enumerate((row["name"]+" · "+sid, f"{row['credits']:g}", state, row["reason"] or "")):
+                item = QtW.QTableWidgetItem(text)
+                item.setToolTip(text)
+                self.table.setItem(i, j, item)
+        if self.rows:
+            self.table.selectRow(current)
+        self.table.blockSignals(False)
+        self.choose()
+
+    def choose(self):
+        i = self.table.currentRow()
+        self.student = None
+        self.taken = set()
+        self.selected.setText("本期没有演示学生。" if not self.rows else "")
+        if i >= 0:
+            row = self.rows[i]
+            sid = row["student_id"]
+            classes = self.data.selector.get_enrollments(sid, self.term, "formal")
+            self.taken = {c.course_id for c in classes}
+            self.selected.setText("已选课程  " + ("、".join(c.course.name for c in classes) or "无"))
+            self.selected.setToolTip(self.selected.text())
+            if row["settled"] == 0 and row["current_term"] == self.term:
+                self.student = sid
+        self.retry_btn.setEnabled(bool(self.student))
+        self.filter()
+
+    def filter(self):
+        self.choices.clear()
+        key = self.search.text().strip().casefold()
+        if self.student:
+            for c in self.data.classes:
+                if c.term != self.term or c.course_id in self.taken:
+                    continue
+                label = (f"{c.course.name} · {c.course_id} · {c.number} 班 · {c.teacher} · "
+                         f"{c.course.credits:g} 学分 · {c.enrolled}/{c.capacity}")
+                if key in label.casefold():
+                    self.choices.addItem(label, c.class_id)
+        self.add_btn.setEnabled(self.choices.count() > 0)
+
+    def add(self):
+        sid = self.student
+        if not sid or not self.choices.currentData():
+            return
+        try:
+            name = self.service.add_class(sid, self.term, self.choices.currentData())
+            self.data.reload()
+            self.refresh(sid)
+            self.notice.setText(f"已给 {sid} 添加《{name}》，请重新结算。")
+        except (ValueError, PermissionError) as exc:
+            self.notice.setText(str(exc))
+
+    def retry(self):
+        sid = self.student
+        if not sid:
+            return
+        try:
+            result = self.service.settle(sid, self.term)
+            self.refresh(sid)
+            self.notice.setText(f"{sid} 结算成功" if result["settled"] else result["reason"])
+        except (ValueError, PermissionError) as exc:
+            self.notice.setText(str(exc))
+
+
 class AdminWindow(RoleWindow, Ui_AdminWindow):
     def __init__(self, data):
         super().__init__(data, "admin", ["users", "catalog", "terms", "upload", "profile"])
         self.combo_role.addItems(["全部身份", *ROLES.values()])
         self.combo_category.addItems(["全部类别", *CATEGORIES])
-        self.combo_source.addItems(["课程信息", "培养方案", "开课计划", "学生信息", "教师信息"])
+        self.combo_source.currentIndexChanged.connect(self.show_sheet)
+        self.label_notice.setText("选择八学期教学班工作簿，切换工作表预览前 20 行。账号查阅表无需导入。")
+        self.file = self.tables = None
+        self.preview_message = "支持完整班表或旧版单表公共课程清单。"
+        self.preview_failed = False
+        self.confirm_import = button("确认导入",self.do_import,"primary")
+        self.confirm_import.setEnabled(False)
+        self.layout_upload.addWidget(self.confirm_import)
+        self.advance_btn = button("进入下个学期",self.advance,"primary")
+        self.review_btn = button("结算与加课",self.review)
+        self.reset_btn = button("重置演示",self.reset_demo,"danger")
+        self.layout_termsPage.addWidget(group(self.review_btn, self.advance_btn, self.reset_btn))
         for edit in (self.edit_users, self.edit_catalog):
             edit.addAction(icon("search"), QtW.QLineEdit.LeadingPosition)
             edit.setClearButtonEnabled(True)
@@ -83,35 +220,172 @@ class AdminWindow(RoleWindow, Ui_AdminWindow):
         self.btn_switch.clicked.connect(self.toggle)
         self.go("users")
 
+    def result(self, result):
+        ok,msg = result
+        self.data.reload()
+        self.refresh()
+        self.feedback(msg,not ok)
+
+    def advance(self):
+        label = self.advance_btn.text()
+        if QtW.QMessageBox.question(self, label,
+                f"关闭第 {self.term} 学期选课并逐人结算正式课表？未达标学生留待处理。",
+                QtW.QMessageBox.Yes | QtW.QMessageBox.No, QtW.QMessageBox.No) != QtW.QMessageBox.Yes:
+            return
+        try:
+            results = self.data.semesters.advance(self.term)
+            done = sum(item["settled"] for item in results)
+            self.review(f"本次批量结算成功 {done} 人，待处理 {len(results)-done} 人。")
+        except (PermissionError, ValueError) as exc:
+            self.feedback(str(exc), True)
+
+    def review(self, message=None):
+        self.data.reload()
+        try:
+            dialog = SettlementDialog(self)
+            if message:
+                dialog.notice.setText(message)
+            dialog.exec_()
+            dialog.deleteLater()
+            self.data.reload()
+            self.refresh()
+        except PermissionError as exc:
+            self.feedback(str(exc), True)
+
+    def reset_demo(self):
+        if QtW.QMessageBox.warning(self, "重置演示",
+                "将关闭选课，并清除本届全部新建学生的选退课、确认、已修及结算记录，"
+                "回到第一学期。保留账号、排课和旧库学生数据。此操作不可撤销。",
+                QtW.QMessageBox.Yes | QtW.QMessageBox.No, QtW.QMessageBox.No) == QtW.QMessageBox.Yes:
+            try:
+                self.data.semesters.reset()
+                self.combo_semester.setCurrentIndex(0)
+                self.result((True, "演示已重置，选课窗口已关闭。"))
+            except PermissionError as exc:
+                self.feedback(str(exc), True)
+
+    def report_import(self, title, message, errors):
+        self.feedback(message, bool(errors))
+        box = QtW.QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.PlainText)
+        box.setText(message)
+        if errors:
+            box.setDetailedText("\n".join(errors))
+        box.exec_()
+
+    def do_import(self):
+        if not self.file:
+            self.feedback("请先预览有效的工作簿。", True)
+            return
+        try:
+            if self.file.read_bytes() != self.content:
+                self.feedback("文件已修改，请重新选择预览。", True)
+                return
+            if self.tables is not None:
+                report = import_workbook(self.data.path, self.data.semesters.actor, self.tables, preview=False)
+                self.data.reload()
+                self.report_import("完整班表导入", self.summary_text(report), report["errors"])
+            else:
+                report = self.data.admin.import_electives(self.file)
+                self.data.reload()
+                msg = "新增 {inserted}，更新 {updated}，失败 {failed}".format(**report)
+                self.report_import("公共课程导入", msg, report["errors"])
+        except (ValueError, PermissionError, OSError, sqlite3.Error) as exc:
+            self.feedback(f"导入失败：{exc}", True)
+
+    @staticmethod
+    def summary_text(report):
+        rows = ["存在冲突，未写入任何记录。" if report["errors"] else "校验通过"]
+        for key in SHEETS:
+            rows.append(f"{key}  新增 {report['added'][key]}  跳过 {report['skipped'][key]}  冲突 {report['conflicts'][key]}")
+        return "\n".join(rows)
+
+    def checklist(self, dialog, label, checked, exclude=None):
+        search = QtW.QLineEdit()
+        search.setPlaceholderText("按课程编号或名称搜索")
+        items = QtW.QListWidget()
+        items.setMinimumHeight(86)
+        items.setSizePolicy(QtW.QSizePolicy.Expanding, QtW.QSizePolicy.Ignored)
+        fit_screen(dialog, 500, 500)
+        for c in self.data.courses:
+            if c.code == exclude:
+                continue
+            item = QtW.QListWidgetItem(f"{c.code}  {c.name}",items)
+            item.setData(Qt.UserRole,c.code)
+            item.setCheckState(Qt.Checked if c.code in checked else Qt.Unchecked)
+        def filter_items(text):
+            for i in range(items.count()):
+                item = items.item(i)
+                item.setHidden(text.casefold() not in item.text().casefold())
+        search.textChanged.connect(filter_items)
+        dialog.layout().addRow(label,search)
+        dialog.layout().addRow(items)
+        # 保持操作按钮位于筛选列表下方。
+        form = dialog.layout()
+        for widget in (dialog.error,dialog.actions):
+            form.takeRow(widget)
+            form.addRow(widget)
+        def chosen():
+            return [items.item(i).data(Qt.UserRole) for i in range(items.count())
+                    if items.item(i).checkState()==Qt.Checked]
+        return chosen,search,items
+
+    def remove(self, code):
+        if QtW.QMessageBox.question(self,"删除用户",f"确认删除 {code} 和关联的学生记录？",
+                QtW.QMessageBox.Yes|QtW.QMessageBox.No,QtW.QMessageBox.No)==QtW.QMessageBox.Yes:
+            self.result(self.data.admin.delete_user(code))
+
     def summary(self):
         self.stats(("用户总数", len(self.data.users)), ("课程总数", len(self.data.courses)),
                    ("正式选课", "开放中" if self.data.is_open(self.term) else "未开放"))
 
     def show_users(self):
         setup(self.table_users, ["账号", "姓名", "身份", "所属单位 / 班级", "操作"],
-              [128, 116, 102, 0, 102])
+              [128, 116, 102, 0, 150])
         for code, (name, role, unit) in self.data.users.items():
             if self.edit_users.text().strip().lower() not in (name + code).lower():
                 continue
             if self.combo_role.currentIndex() and self.combo_role.currentText() != role:
                 continue
             action = group(button("编辑", partial(self.edit_user, code)))
-            if code in ACCOUNTS.values():
-                action = "演示账号"
+            if code != self.account:
+                action = group(button("编辑",partial(self.edit_user,code)),button("删除",partial(self.remove,code)))
             append(self.table_users, code, name, tag(role), unit, action)
-        self.feedback(f"共 {self.table_users.rowCount()} 位用户  ·  演示登录账号为只读")
+        self.feedback(f"共 {self.table_users.rowCount()} 位用户")
 
     def edit_user(self, code):
-        fields = [("账号", None), ("姓名", None), ("身份", ROLES.values()), ("单位 / 班级", None)]
+        fields = [("账号", None), ("姓名", None), ("身份", ROLES.values() if code else ["学生", "教师"]), ("单位 / 班级", None)]
         values = [code, *self.data.users[code]] if code else ["", "", "学生", ""]
+        if code:
+            values[-1] = self.data.units[code] or values[-1]
         dialog = RecordDialog(self, "用户信息", fields, values, bool(code))
+        dialog.inputs[2].setEnabled(not code)
+        term,done = self.data.progress(self.data.ids.get(code))
+        terms = QtW.QComboBox()
+        terms.addItems(TERMS)
+        terms.setCurrentIndex(term-1)
+        dialog.layout().addRow("学生当前学期",terms)
+        completed,search,items = self.checklist(dialog,"学生已修",done)
+        def display_role(role):
+            for widget in (terms,search,items):
+                widget.setVisible(role=="学生")
+                label = dialog.layout().labelForField(widget)
+                if label:
+                    label.setVisible(role=="学生")
+        dialog.inputs[2].currentTextChanged.connect(display_role)
+        display_role(dialog.inputs[2].currentText())
         if dialog.exec_():
             key, *row = dialog.values
-            if not code and key in self.data.users:
-                self.feedback("账号已存在。", True)
+            name,role,unit = row
+            admin = self.data.admin
+            if code:
+                result = admin.update_user(key,name,unit_detail=unit,department=None if role=="学生" else unit)
             else:
-                self.data.users[key] = tuple(row)
-                self.refresh()
+                result = admin.create_user(key,name,role,unit_detail=unit,department="" if role=="学生" else unit)
+            if result[0] and role=="学生":
+                admin.set_progress(self.data.ids.get(key,key),terms.currentIndex()+1,completed())
+            self.result(result)
         dialog.deleteLater()
 
     def show_catalog(self):
@@ -128,27 +402,22 @@ class AdminWindow(RoleWindow, Ui_AdminWindow):
 
     def edit_course(self, course):
         fields = [("编号", None), ("名称", None), ("类别", CATEGORIES),
-                  ("学分", None), ("建议学期", TERMS), ("先修课程", None)]
-        values = ["", "", CATEGORIES[0], 2, TERMS[self.term-1], ""]
+                  ("学分", None), ("建议学期", TERMS)]
+        values = ["", "", CATEGORIES[0], 2, TERMS[self.term-1]]
         if course:
             values = [course.code, course.name, course.category, course.credits,
-                      TERMS[course.term-1], course.prerequisite]
+                      TERMS[course.term-1]]
         dialog = RecordDialog(self, "课程信息", fields, values, bool(course))
+        cid = course.code if course else None
+        parents, _, _ = self.checklist(dialog, "直接先修", self.data.admin.relations(cid, direct=True), cid)
         if dialog.exec_():
-            code, name, cat, credit, term, pre = dialog.values
-            if course:
-                course.name, course.category, course.credits = name, cat, credit
-                course.term, course.prerequisite = TERMS.index(term)+1, pre
-            elif any(c.code == code for c in self.data.courses):
-                self.feedback("课程编号已存在。", True)
-                dialog.deleteLater()
-                return
-            else:
-                self.data.courses.append(Course(code, name, cat, credit, TERMS.index(term)+1, pre))
-            self.refresh()
+            code, name, cat, credit, term = dialog.values
+            save = self.data.admin.update_course if course else self.data.admin.create_course
+            self.result(save(code, name, cat, credit, TERMS.index(term)+1, parents()))
         dialog.deleteLater()
 
     def show_terms(self):
+        self.advance_btn.setText("结束第八学期" if self.term==8 else "进入下个学期")
         start, end = self.data.windows[self.term]
         self.date_start.setDateTime(start)
         self.date_end.setDateTime(end)
@@ -166,49 +435,76 @@ class AdminWindow(RoleWindow, Ui_AdminWindow):
         if start >= end:
             self.feedback("结束时间必须晚于开始时间。", True)
             return False
-        self.data.windows[self.term] = start, end
-        self.refresh()
-        self.feedback("选课时间已在本次演示中更新。")
-        return True
+        result = self.data.admin.set_semester_window(self.term, start, end)
+        self.result(result)
+        return result[0]
 
     def toggle(self):
         if self.data.open_term == self.term:
-            self.data.open_term = None
+            self.result(self.data.admin.close_semester(self.term))
         elif self.save_dates():
-            self.data.open_term = self.term
-        else:
-            return
-        self.refresh()
+            self.result(self.data.admin.open_semester(self.term))
 
     def show_upload(self):
-        self.feedback("仅显示首张工作表的前 20 行、前 12 列。")
+        self.feedback(self.preview_message, self.preview_failed)
 
     def browse(self):
         filename, _ = QtW.QFileDialog.getOpenFileName(self, "选择工作簿", "", "Excel (*.xlsx)")
         if filename:
             self.preview_file(Path(filename))
 
+    def show_sheet(self):
+        if not self.tables:
+            return
+        name = self.combo_source.currentText()
+        if name in self.tables:
+            self.render_rows(SHEETS[name], [row for _, row in self.tables[name][:20]])
+
+    def render_rows(self, headers, rows):
+        setup(self.table_upload, headers, [155]*len(headers), 42)
+        for row in rows:
+            append(self.table_upload, *["" if v is None else v for v in row])
+
     def preview_file(self, path: Path):
+        from openpyxl import load_workbook
+        self.file = self.tables = None
+        self.confirm_import.setEnabled(False)
+        self.confirm_import.setToolTip("")
+        self.combo_source.clear()
         self.edit_file.clear()
         self.table_upload.clear()
         self.table_upload.setRowCount(0)
+        self.preview_failed = True
         try:
-            from openpyxl import load_workbook
-            book = load_workbook(path, read_only=True, data_only=True)
-            try:
-                sheet = book.worksheets[0]
-                rows = list(sheet.iter_rows(max_row=min(20, sheet.max_row or 20),
-                                            max_col=min(12, sheet.max_column or 12), values_only=True))
-            finally:
-                book.close()
+            self.content = path.read_bytes()
+            with closing(load_workbook(BytesIO(self.content), read_only=True, data_only=True)) as book:
+                complete = len(book.sheetnames) > 1 or book.sheetnames[0] in SHEETS
+                if not complete:
+                    rows = list(islice(book.worksheets[0].values, 21))
+                    if not rows or any("密码" in str(h) for h in rows[0]):
+                        raise ValueError("请勿上传账号查阅表或空表。")
+                    self.combo_source.addItem("公共课程清单")
+                    self.render_rows([str(k or "") for k in rows[0]], rows[1:])
+                    if not set(HEADERS[:7]).issubset({str(k).strip() for k in rows[0]}):
+                        raise ValueError("未找到公共课程清单的必要表头。")
+                    self.preview_message = "旧版清单仅导入公共课程，不创建教学班。"
+            if complete:
+                self.tables = read_workbook(self.content)
+                for key in SHEETS:
+                    self.combo_source.addItem(key)
+                self.show_sheet()
+                report = import_workbook(self.data.path, self.data.semesters.actor, self.tables)
+                msg = self.summary_text(report)
+                if report["errors"]:
+                    self.preview_message = f"发现 {len(report['errors'])} 个问题，请修正后重新预览。"
+                    self.report_import("班表预检", msg, report["errors"])
+                    return
+                self.preview_message = "预检通过 · " + "   ".join(f"{k} {len(v)}" for k,v in self.tables.items())
+                self.confirm_import.setToolTip(msg)
+            self.preview_failed = False
+            self.file = path
+            self.edit_file.setText(path.name)
+            self.confirm_import.setEnabled(True)
         except Exception as exc:
-            self.feedback(f"无法读取工作簿，请检查文件格式。({type(exc).__name__})", True)
-            return
-        if not rows or not any(v is not None for row in rows for v in row):
-            self.feedback("工作表为空。", True)
-            return
-        self.edit_file.setText(path.name)
-        setup(self.table_upload, [str(v or "") for v in rows[0]], [155]*len(rows[0]), 42)
-        for row in rows[1:]:
-            append(self.table_upload, *["" if v is None else v for v in row])
+            self.preview_message = f"无法读取工作簿：{exc}"
         self.show_upload()

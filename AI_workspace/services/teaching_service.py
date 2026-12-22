@@ -1,5 +1,6 @@
 """教师开课与教学班管理服务。"""
 from database.connection import get_connection
+from .conflict_service import check_teaching_slots
 from .course_service import count_formal_enrolled
 from .schedule_service import ScheduleService
 
@@ -18,8 +19,12 @@ class TeachingService:
         for item in slots:
             if len(item) < 4:
                 return False, "上课时段格式不正确。"
-            day, start_p, end_p, room = item[0], int(item[1]), int(item[2]), str(item[3]).strip()
-            if int(day) < 0 or int(day) > 6:
+            try:
+                day, start_p, end_p = map(int, item[:3])
+            except (TypeError, ValueError):
+                return False, "星期和节次须为整数。"
+            room = str(item[3] or "").strip()
+            if not 0 <= day <= 6:
                 return False, "星期必须在 0~6（周一至周日）之间。"
             if start_p < 1 or end_p > 12 or start_p > end_p:
                 return False, "节次范围无效（需满足 1 <= 开始节次 <= 结束节次 <= 12）。"
@@ -27,11 +32,22 @@ class TeachingService:
                 return False, "请填写教室地点。"
         return True, ""
 
+    @staticmethod
+    def _save_slots(conn, cid, slots):
+        for item in slots:
+            day, start_p, end_p, room = int(item[0]), int(item[1]), int(item[2]), str(item[3]).strip()
+            t_type = item[4] if len(item) >= 5 else "理论课"
+            conn.execute(
+                "INSERT INTO schedules (class_id, weekday, start_period, end_period, classroom, teaching_type) VALUES (?, ?, ?, ?, ?, ?)",
+                (cid, day, start_p, end_p, room, t_type),
+            )
+
     def create_teaching_class(self, course_id, teacher_id, semester_id, class_number, capacity, slots, class_id=None, class_name=""):
         """新建教学班并保存多个上课时段。返回 (是否成功, 提示信息, class_id)。"""
-        number = str(class_number or "").strip().zfill(2)
+        number = str(class_number or "").strip()
         if not number:
             return False, "请填写班号。", None
+        number = number.zfill(2)
         cap = int(capacity)
         if cap < 1:
             return False, "人数上限必须大于 0。", None
@@ -44,6 +60,7 @@ class TeachingService:
 
         conn = get_connection(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             course_row = conn.execute("SELECT course_name FROM courses WHERE course_id = ?", (course_id,)).fetchone()
             if not course_row:
                 return False, "课程不存在: " + str(course_id), None
@@ -57,6 +74,9 @@ class TeachingService:
             if dup:
                 return False, "该课程在本学期已存在相同班号的教学班。", None
 
+            reason = check_teaching_slots(conn, teacher_id, sem_id, slots)
+            if reason:
+                return False, reason, None
             final_name = class_name or (course_row["course_name"] + number + "班")
             conn.execute(
                 """
@@ -65,13 +85,7 @@ class TeachingService:
                 """,
                 (cid, course_id, teacher_id, sem_id, number, final_name, cap),
             )
-            for item in slots:
-                day, start_p, end_p, room = int(item[0]), int(item[1]), int(item[2]), str(item[3]).strip()
-                t_type = item[4] if len(item) >= 5 else "理论课"
-                conn.execute(
-                    "INSERT INTO schedules (class_id, weekday, start_period, end_period, classroom, teaching_type) VALUES (?, ?, ?, ?, ?, ?)",
-                    (cid, day, start_p, end_p, room, t_type),
-                )
+            self._save_slots(conn, cid, slots)
             conn.commit()
             return True, "教学班创建成功。", cid
         except Exception:
@@ -82,7 +96,10 @@ class TeachingService:
 
     def update_teaching_class(self, class_id, class_number, capacity, slots):
         """修改教学班的班号、容量和上课时段。返回 (是否成功, 提示信息)。"""
-        number = str(class_number or "").strip().zfill(2)
+        number = str(class_number or "").strip()
+        if not number or int(capacity) < 1:
+            return False, "班号不能为空，容量须为正数"
+        number = number.zfill(2)
         cap = int(capacity)
         ok, msg = self._validate_slots(slots)
         if not ok:
@@ -90,6 +107,7 @@ class TeachingService:
 
         conn = get_connection(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM teaching_classes WHERE class_id = ?", (class_id,)).fetchone()
             if not row:
                 return False, "教学班不存在。"
@@ -108,18 +126,15 @@ class TeachingService:
             if dup:
                 return False, "同课程本学期已存在其他相同班号的教学班。"
 
+            reason = check_teaching_slots(conn, row["teacher_id"], row["semester_id"], slots, class_id)
+            if reason:
+                return False, reason
             conn.execute(
                 "UPDATE teaching_classes SET class_number = ?, capacity = ? WHERE class_id = ?",
                 (number, cap, class_id),
             )
             conn.execute("DELETE FROM schedules WHERE class_id = ?", (class_id,))
-            for item in slots:
-                day, start_p, end_p, room = int(item[0]), int(item[1]), int(item[2]), str(item[3]).strip()
-                t_type = item[4] if len(item) >= 5 else "理论课"
-                conn.execute(
-                    "INSERT INTO schedules (class_id, weekday, start_period, end_period, classroom, teaching_type) VALUES (?, ?, ?, ?, ?, ?)",
-                    (class_id, day, start_p, end_p, room, t_type),
-                )
+            self._save_slots(conn, class_id, slots)
             conn.commit()
             return True, "教学班已更新。"
         except Exception:

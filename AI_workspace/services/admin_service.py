@@ -2,12 +2,17 @@
 from datetime import datetime
 
 from database.connection import get_connection
-from database.import_data import import_all_from_dir
+from database.import_data import import_electives, PUBLIC
+from contextlib import closing, contextmanager
+from .rules import related, REQUIRED
 from database.init_db import DEFAULT_PLAN_ID
 from models.course import normalize_category
 from models.user import normalize_role
-from .login_service import build_user_object, hash_password
-from .selection_service import parse_datetime_text
+from .login_service import STAFF_PASSWORD, build_user_object, hash_password, insert_account, require_admin
+from .course_service import load_prerequisites_map
+from .credit_service import calculate_credits
+from . import rules
+from .selection_service import SelectionService, parse_datetime_text
 
 
 class AdminService:
@@ -41,40 +46,29 @@ class AdminService:
         finally:
             conn.close()
 
-    def create_user(self, username, name, role, password="demo", department="", unit_detail="", grade="", is_team_member=False):
+    def create_user(self, username, name, role, password=None, department="", unit_detail="", grade="", is_team_member=False):
         """新增用户（同步写入对应身份子表）。返回 (是否成功, 提示信息)。"""
         account = str(username or "").strip()
         real_name = str(name or "").strip()
         if not account or not real_name:
             return False, "请填写账号和姓名。"
         norm_role = normalize_role(role)
+        if password is None:
+            password = "demo" if norm_role == "student" else STAFF_PASSWORD
+        if not str(password).strip():
+            return False, "密码不能为空。"
 
         conn = get_connection(self.db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             dup = conn.execute("SELECT 1 FROM users WHERE username = ? OR user_id = ?", (account, account)).fetchone()
+            if norm_role == "admin" and conn.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
+                return False, "已有管理员账号。"
             if dup:
                 return False, "账号已存在。"
 
-            dept = department or ("教务处" if norm_role == "admin" else "资源与环境工程学院")
-            conn.execute(
-                "INSERT INTO users (user_id, username, password_hash, name, role, department) VALUES (?, ?, ?, ?, ?, ?)",
-                (account, account, hash_password(password), real_name, norm_role, dept),
-            )
-            if norm_role == "student":
-                conn.execute(
-                    "INSERT INTO students (student_id, user_id, major, class_name, grade, plan_id, is_team_member) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (account, account, "地理信息科学", unit_detail, grade, DEFAULT_PLAN_ID, 1 if is_team_member else 0),
-                )
-            elif norm_role == "teacher":
-                conn.execute(
-                    "INSERT INTO teachers (teacher_id, user_id, department, title) VALUES (?, ?, ?, ?)",
-                    (account, account, unit_detail or dept, ""),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO administrators (admin_id, user_id, department, position) VALUES (?, ?, ?, ?)",
-                    (account, account, unit_detail or dept, "教务管理员"),
-                )
+            insert_account(conn, account, real_name, norm_role, password, department,
+                           unit_detail, grade, is_team_member)
             conn.commit()
             return True, "用户创建成功。"
         except Exception:
@@ -163,6 +157,8 @@ class AdminService:
                 """,
                 (cid, cname, normalize_category(category), float(credits), int(recommended_semester), description),
             )
+            if not self._plan(conn,cid,category,recommended_semester,prerequisite_ids):
+                return False, "先修关系不能形成循环"
             if prerequisite_ids:
                 for pre_id in prerequisite_ids:
                     if pre_id and pre_id != cid:
@@ -191,8 +187,11 @@ class AdminService:
                 """,
                 (course_name, normalize_category(category), float(credits), int(recommended_semester), course_id),
             )
+            if not self._plan(conn,course_id,category,recommended_semester,prerequisite_ids):
+                return False, "先修关系不能形成循环"
             if prerequisite_ids is not None:
-                conn.execute("DELETE FROM prerequisites WHERE course_id = ?", (course_id,))
+                for old in related(conn,course_id,direct=True) - set(prerequisite_ids):
+                    conn.execute("DELETE FROM prerequisites WHERE course_id=? AND prerequisite_id=?",(course_id,old))
                 for pre_id in prerequisite_ids:
                     if pre_id and pre_id != course_id:
                         conn.execute(
@@ -343,6 +342,148 @@ class AdminService:
         finally:
             conn.close()
 
-    def import_excel_directory(self, data_dir=None, default_password="demo"):
-        """从指定目录导入全部 5 个 Excel 文件。"""
-        return import_all_from_dir(data_dir=data_dir, db_path=self.db_path, default_password=default_password)
+    def import_electives(self, path):
+        return import_electives(path,self.db_path)
+
+    def get_progress(self, student):
+        from .prerequisite_service import passed
+        with closing(get_connection(self.db_path)) as db:
+            row = db.execute("SELECT current_term FROM student_terms WHERE student_id=?", (student,)).fetchone()
+            return row[0] if row else 1, passed(db, student)
+
+    def set_progress(self, student, term, completed):
+        if term not in range(1,9):
+            raise ValueError("学期须为 1–8")
+        with closing(get_connection(self.db_path)) as db, db:
+            db.execute("INSERT INTO student_terms VALUES (?,?) ON CONFLICT(student_id) DO UPDATE SET current_term=excluded.current_term",(student,term))
+            old = {r[0] for r in db.execute("SELECT course_id FROM academic_records WHERE student_id=? AND passed=1",(student,))}
+            completed = set(completed)
+            for cid in old - completed:
+                db.execute("UPDATE academic_records SET passed=0 WHERE student_id=? AND course_id=?", (student,cid))
+            for cid in completed - old:
+                db.execute("""INSERT INTO academic_records(student_id,course_id,semester_id) VALUES (?,?,?)
+                    ON CONFLICT(student_id,course_id,semester_id) DO UPDATE SET passed=1""",(student,cid,max(1,term-1)))
+
+    def relations(self, code, reverse=False, direct=False):
+        with closing(get_connection(self.db_path)) as db:
+            return related(db,code,reverse,direct)
+
+    @staticmethod
+    def _plan(db, code, cat, term, parents):
+        if parents is not None and ({code}|related(db,code,True)) & set(parents):
+            return False
+        if normalize_category(cat) in PUBLIC:
+            db.execute("DELETE FROM plan_courses WHERE course_id=? AND plan_id=?", (code,DEFAULT_PLAN_ID))
+        else:
+            db.execute("""INSERT INTO plan_courses(plan_id,course_id,recommended_semester,is_required)
+                VALUES (?,?,?,?) ON CONFLICT(plan_id,course_id) DO UPDATE SET
+                recommended_semester=excluded.recommended_semester,is_required=excluded.is_required""",
+                (DEFAULT_PLAN_ID,code,term,normalize_category(cat) in REQUIRED))
+        return True
+
+
+class SemesterService:
+    """按原学期逐人结算，关窗后为待处理学生加课。"""
+
+    def __init__(self, path, actor):
+        self.path = path
+        self.actor = actor
+        self.selector = SelectionService(path)
+
+    @contextmanager
+    def transaction(self, write=True):
+        with closing(get_connection(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            require_admin(db, self.actor)
+            yield db
+
+    def roster(self, term):
+        """列出本期学生以及已办理本期结算的学生，供管理员逐项复查。"""
+        with self.transaction(False) as db:
+            return [dict(r) for r in db.execute("""
+                SELECT s.student_id,u.name,t.current_term,r.settled,r.reason,
+                    coalesce(r.credits, (SELECT sum(c.credits) FROM enrollments e
+                        JOIN courses c USING(course_id) WHERE e.student_id=s.student_id
+                        AND e.semester_id=? AND e.mode='formal' AND e.status='selected'),0) AS credits
+                FROM demo_students d JOIN students s USING(student_id)
+                JOIN users u USING(user_id) JOIN student_terms t USING(student_id)
+                LEFT JOIN semester_results r ON r.student_id=s.student_id AND r.semester_id=?
+                WHERE u.is_active AND (t.current_term=? OR r.student_id IS NOT NULL)
+                ORDER BY r.settled IS NULL,r.settled,s.student_id""", (term, term, term))]
+
+    def _check(self, db, student, term):
+        row = db.execute("""SELECT current_term FROM demo_students JOIN student_terms USING(student_id)
+                JOIN students USING(student_id) JOIN users USING(user_id)
+                WHERE student_id=? AND is_active=1""", (student,)).fetchone()
+        if not row or row[0] != term or self.selector._settled(db, student, term):
+            raise ValueError("该学生不在本期演示名单中或已经结算。")
+
+        if db.execute("SELECT is_open FROM semesters WHERE semester_id=?", (term,)).fetchone()[0]:
+            raise ValueError("请先关闭该学期的选课窗口。")
+
+    def advance(self, term):
+        if term not in range(1, 9):
+            raise ValueError("学期须为 1–8。")
+        with self.transaction() as db:
+            db.execute("UPDATE semesters SET is_open=0 WHERE semester_id=?", (term,))
+        results = []
+        for row in self.roster(term):
+            if row["settled"] or row["current_term"] != term:
+                continue
+            sid = row["student_id"]
+            try:
+                results.append(self.settle(sid, term))
+            except ValueError as exc:
+                results.append(dict(student_id=sid, settled=False, reason=str(exc)))
+        return results
+
+    def settle(self, student, term):
+        with self.transaction() as db:
+            self._check(db, student, term)
+            ok, reason, classes = self.selector._validate_formal(db, student, term)
+            credits = calculate_credits(classes)
+            if ok:
+                db.execute("""INSERT OR IGNORE INTO semester_confirmations(student_id,semester_id)
+                              VALUES (?,?)""", (student, term))
+                db.executemany("""INSERT INTO academic_records(student_id,course_id,semester_id,passed)
+                    VALUES (?,?,?,1) ON CONFLICT(student_id,course_id,semester_id)
+                    DO UPDATE SET passed=1""", [(student, c.course_id, term) for c in classes])
+                db.execute("UPDATE student_terms SET current_term=? WHERE student_id=?",
+                           (min(8, term + 1), student))
+            db.execute("""INSERT INTO semester_results VALUES (?,?,?,?,?)
+                ON CONFLICT(student_id,semester_id) DO UPDATE SET settled=excluded.settled,
+                credits=excluded.credits, reason=excluded.reason""", (student, term, ok, credits, reason))
+            return dict(student_id=student, settled=ok, reason=reason, credits=credits)
+
+    def add_class(self, student, term, class_id):
+        with self.transaction() as db:
+            self._check(db, student, term)
+            if not db.execute("""SELECT 1 FROM semester_results
+                    WHERE student_id=? AND semester_id=? AND settled=0""", (student, term)).fetchone():
+                raise ValueError("请先办理本学期结算，再为待处理学生加课。")
+            prereqs = load_prerequisites_map(db)
+            target = self.selector._load_class(db, class_id, prereqs)
+            if not target or target.semester_id != term:
+                raise ValueError("教学班不属于待处理学期。")
+            selected = self.selector._load_selected_classes(db, student, term, "formal", prereqs)
+            if any(c.course_id == target.course_id for c in selected):
+                raise ValueError("该课程已经选入。")
+            if target.enrolled_count >= target.capacity:
+                raise ValueError("教学班已满。")
+            _, error = rules.evaluate(db, student, target, selected)
+            if error:
+                raise ValueError(error)
+            db.execute("""INSERT INTO enrollments(student_id,class_id,course_id,semester_id,mode,status)
+                          VALUES (?,?,?,?,'formal','selected')""", (student, class_id, target.course_id, term))
+            valid, reason, classes = self.selector._validate_formal(db, student, term)
+            db.execute("""UPDATE semester_results SET credits=?,reason=?
+                          WHERE student_id=? AND semester_id=?""",
+                       (calculate_credits(classes), "请重新结算" if valid else reason, student, term))
+            return target.course.name
+
+    def reset(self):
+        with self.transaction() as db:
+            for table in ("enrollments", "academic_records", "semester_confirmations", "semester_results"):
+                db.execute(f"DELETE FROM {table} WHERE student_id IN (SELECT student_id FROM demo_students)")
+            db.execute("UPDATE student_terms SET current_term=1 WHERE student_id IN (SELECT student_id FROM demo_students)")
+            db.execute("UPDATE semesters SET is_open=0 WHERE is_open=1")
