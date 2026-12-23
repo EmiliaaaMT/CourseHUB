@@ -147,6 +147,10 @@ class SelectionService:
                 if not (start_dt <= current <= end_dt):
                     conn.rollback()
                     return False, "当前不在正式选课时间范围内。"
+                current_term = self._current_term(conn, student_id)
+                if target.semester_id != current_term:
+                    conn.rollback()
+                    return False, f"当前处于第 {current_term} 学期，仅可参加本学期的正式选课。"
 
             # 检查是否已经选过同一个教学班，或同一门课程的其他班
             selected = self._load_selected_classes(conn, student_id, target.semester_id, norm_mode, prereq_map)
@@ -244,6 +248,10 @@ class SelectionService:
                 if not (start_dt <= current <= end_dt):
                     conn.rollback()
                     return False, "当前不在正式退课时间范围内。"
+                current_term = self._current_term(conn, student_id)
+                if row["semester_id"] != current_term:
+                    conn.rollback()
+                    return False, f"当前处于第 {current_term} 学期，仅可退选本学期的正式课程。"
 
             rules.guard_drop(conn,student_id,row["course_id"],row["semester_id"],norm_mode)
             conn.execute(
@@ -284,10 +292,13 @@ class SelectionService:
         if not open_semesters:
             return summary
 
+        with closing(get_connection(self.db_path)) as db:
+            current_term = self._current_term(db, student_id)
+            dependent = {r[0] for r in db.execute("SELECT course_id FROM concurrent_allowed")}
         for sem_id in open_semesters:
+            if sem_id != current_term:
+                continue
             mock_classes = self.get_enrollments(student_id, semester_id=sem_id, mode="mock")
-            with closing(get_connection(self.db_path)) as db:
-                dependent = {r[0] for r in db.execute("SELECT course_id FROM concurrent_allowed")}
             for tc in sorted(mock_classes,key=lambda t:t.course_id in dependent):
                 ok, msg = self.select_course(
                     student_id=student_id,
@@ -325,6 +336,8 @@ class SelectionService:
             return {}
         pending = {}
         with closing(get_connection(self.db_path)) as db:
+            if mode == "formal" and self._current_term(db, student_id) != semester_id:
+                return {}
             courses = db.execute("""SELECT c.course_id, c.course_name FROM courses c
                 JOIN plan_courses p ON p.course_id = c.course_id
                 JOIN students s ON s.plan_id = p.plan_id
@@ -373,6 +386,15 @@ class SelectionService:
         return total >= minimum, f"本学期 {total:g} 学分，最低 {minimum:g} 学分"
 
     @staticmethod
+    def _current_term(db, student_id):
+        """查询学生当前所处学期（student_terms.current_term），默认返回 1。"""
+        row = db.execute(
+            "SELECT current_term FROM student_terms WHERE student_id = ?",
+            (student_id,),
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else 1
+
+    @staticmethod
     def _settled(db, student, term):
         return bool(db.execute("""SELECT 1 FROM semester_results
             WHERE student_id=? AND semester_id=? AND settled=1""", (student, term)).fetchone())
@@ -412,6 +434,9 @@ class SelectionService:
                 return False,"请在正式选课开放期间确认"
             if self._settled(db, student_id, semester_id):
                 return False, "该学期已结算。"
+            current_term = self._current_term(db, student_id)
+            if semester_id != current_term:
+                return False, f"当前处于第 {current_term} 学期，仅可确认本学期的正式课表。"
             valid, message, classes = self._validate_formal(db, student_id, semester_id)
             if not valid:
                 return False, message
@@ -433,7 +458,9 @@ class SelectionService:
         result = {}
         with closing(get_connection(self.db_path)) as db:
             is_settled = self._settled(db, student_id, semester_id)
-            if mode == "formal" and is_settled:
+            current_term = self._current_term(db, student_id)
+            not_current_term = mode == "formal" and current_term != semester_id
+            if mode == "formal" and (is_settled or not_current_term):
                 opened = False
             passed_in_term = rules.passed(db, student_id, semester_id + 1) if is_settled else set()
             for target in classes:
@@ -444,7 +471,12 @@ class SelectionService:
                 elif chosen.get(target.course_id) == target.class_id:
                     status = "已选", ""
                 elif not opened:
-                    reason = "当前学期已结算" if is_settled else "当前学期未开放正式选课"
+                    if is_settled:
+                        reason = "当前学期已结算"
+                    elif not_current_term:
+                        reason = f"当前处于第 {current_term} 学期，仅可参加本学期的正式选课"
+                    else:
+                        reason = "当前学期未开放正式选课"
                     status = "未开放", reason
                 elif mode == "formal" and count_formal_enrolled(db, target.class_id) >= target.capacity:
                     status = "已满", "该教学班暂无剩余名额"

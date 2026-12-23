@@ -89,6 +89,7 @@ class CreditTests(unittest.TestCase):
             service = SelectionService(path)
             teach = TeachingService(path)
             for term in (6, 7, 8):
+                admin.set_progress("s", term, [])
                 admin.open_semester(term, "2020-01-01 00:00", "2099-01-01 00:00")
                 self.assertEqual(service.confirm_semester("s", term)[0], term >= 7)
                 for day, code in enumerate(("a", "b")):

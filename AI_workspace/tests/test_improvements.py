@@ -242,6 +242,60 @@ class ImprovementsTest(unittest.TestCase):
         self.assertFalse(self.selector.is_semester_open("abc"))
         self.assertFalse(self.selector.is_semester_open(9))
 
+    def test_formal_selection_restricted_to_current_term(self):
+        """#46: 低年级学生在高年级正式选课开放期不得跨学期正式选课、退课、自动选课、确认或转正；模拟选课不受限。"""
+        from services.course_service import CourseService
+        from services.teaching_service import TeachingService
+        tea = TeachingService(self.db_path)
+        catalog = CourseService(self.db_path)
+        self.assertTrue(self.admin.create_user("stu_s1", "大一学生", "student", "1234")[0])
+        self.assertTrue(self.admin.create_user("stu_s5", "大三学生", "student", "1234")[0])
+        self.admin.set_progress("stu_s5", 5, [])
+        self.assertTrue(self.admin.create_user("T903", "吴老师", "teacher", "123456")[0])
+        self.assertTrue(self.admin.create_course("GE905", "高年级通选", "通识选修", 2.0, 5)[0])
+        ok, _, cid = tea.create_teaching_class("GE905", "T903", 5, "01", 40, [(0, 1, 2, "教一201")])
+        self.assertTrue(ok)
+        self.assertTrue(self.admin.open_semester(5, "2020-01-01 00:00", "2099-01-01 00:00")[0])
+
+        # 大一学生模拟选课仍可提前选择第5学期课程
+        self.assertTrue(self.selector.select_course("stu_s1", cid, "mock")[0])
+        # 大一学生正式选课、自动选课、确认、自动转正均应被阻止
+        ok_sel, msg_sel = self.selector.select_course("stu_s1", cid, "formal")
+        self.assertFalse(ok_sel)
+        self.assertIn("第 1 学期", msg_sel)
+        self.assertEqual(self.selector.enter_semester("stu_s1", 5, "formal"), {})
+        self.assertEqual(self.selector.get_enrollments("stu_s1", 5, "formal"), [])
+        ok_conf, msg_conf = self.selector.confirm_semester("stu_s1", 5)
+        self.assertFalse(ok_conf)
+        self.assertIn("第 1 学期", msg_conf)
+        promo_s1 = self.selector.promote_mock_to_formal("stu_s1")
+        self.assertEqual(promo_s1["promoted"], [])
+        self.assertEqual(self.selector.get_enrollments("stu_s1", 5, "formal"), [])
+        s5_classes = catalog.get_courses(semester_id=5)
+        states_s1 = self.selector.availability_for_term("stu_s1", 5, s5_classes, "formal")
+        self.assertEqual(states_s1[cid][0], "未开放")
+        self.assertIn("第 1 学期", states_s1[cid][1])
+
+        # 即使存在异常跨学期正式记录，低年级学生也不得跨学期正式退课
+        conn = get_connection(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO enrollments (student_id, class_id, course_id, semester_id, mode, status) VALUES (?, ?, ?, 5, 'formal', 'selected')",
+                ("stu_s1", cid, "GE905"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        ok_drop, msg_drop = self.selector.drop_course("stu_s1", cid, "formal")
+        self.assertFalse(ok_drop)
+        self.assertIn("第 1 学期", msg_drop)
+
+        # 大三学生（current_term=5）可正常正式选课及自动转正
+        self.assertTrue(self.selector.select_course("stu_s5", cid, "mock")[0])
+        promo_s5 = self.selector.promote_mock_to_formal("stu_s5")
+        self.assertIn(cid, promo_s5["promoted"])
+        self.assertTrue(self.selector.drop_course("stu_s5", cid, "formal")[0])
+
 
 if __name__ == "__main__":
     unittest.main()
