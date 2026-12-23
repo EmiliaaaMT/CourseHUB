@@ -451,26 +451,16 @@ class AdminWindow(RoleWindow, Ui_AdminWindow):
         dialog.inputs[0].setEnabled(True)
         if dialog.exec_():
             min_c, max_c, grad_c = dialog.values
-            try:
-                if float(min_c) > float(max_c):
-                    self.feedback("每学期最低学分不能高于最高学分。", True)
-                    dialog.deleteLater()
-                    return
-            except ValueError:
-                self.feedback("规则值必须为数字。", True)
+            values = {
+                "min_credits_per_semester": min_c,
+                "max_credits_per_semester": max_c,
+                "graduation_min_credits": grad_c,
+            }
+            ok, msg = self.data.admin.set_rules(values)
+            if not ok:
+                self.feedback(msg, True)
                 dialog.deleteLater()
                 return
-            pairs = [
-                ("max_credits_per_semester", max_c),
-                ("min_credits_per_semester", min_c),
-                ("graduation_min_credits", grad_c),
-            ]
-            for key, val in pairs:
-                ok, msg = self.data.admin.set_rule(key, val)
-                if not ok:
-                    self.feedback(msg, True)
-                    dialog.deleteLater()
-                    return
             self.data.reload()
             self.refresh()
             self.feedback("系统学分规则已保存并生效。")

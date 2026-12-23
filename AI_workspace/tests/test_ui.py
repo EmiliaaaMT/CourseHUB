@@ -283,3 +283,17 @@ class UiTest(unittest.TestCase):
         with patch.object(Path, "read_bytes", return_value=buffer.getvalue()):
             admin.preview_file(Path("test.xlsx"))
         self.assertEqual(admin.table_upload.item(0, 0).text(), "地图学")
+
+    def test_detail_list_dialog_is_scrollable_and_bounded(self):
+        from windows.student_window import DetailListDialog
+        dialog = DetailListDialog(None, "课程明细", [f"课程 {i}" for i in range(100)])
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.show()
+        self.app.processEvents()
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.items.count(), 100)
+        self.assertGreater(dialog.items.verticalScrollBar().maximum(), 0)
+        self.assertLessEqual(
+            dialog.height(),
+            self.app.primaryScreen().availableGeometry().height(),
+        )

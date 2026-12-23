@@ -7,7 +7,7 @@ from PyQt5.QtCore import Qt, QSize, QTimer
 from ui.generated.ui_student import Ui_StudentWindow
 from .common import (
     RoleWindow, append, button, describe, export_schedule_xlsx,
-    group, icon, setup, tag, time_text,
+    fit_screen, group, icon, setup, tag, time_text,
 )
 from .constants import CATEGORIES, DAYS, TERMS
 from services.credit_service import calculate_credits
@@ -20,6 +20,34 @@ COLORS = [
     ("math", "#3a72b8", "#e3eefb"), ("mountain", "#c9971a", "#fff4d6"),
     ("map", "#2f6fbf", "#dbe9f8"), ("layers", "#00489b", "#e8f0fa"),
 ]
+
+
+class DetailListDialog(QtW.QDialog):
+    """使用固定大小、可滚动的列表展示较长的课程明细。"""
+
+    def __init__(self, parent, title, lines):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        layout = QtW.QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+        heading = QtW.QLabel(title)
+        heading.setObjectName("label_picked")
+        layout.addWidget(heading)
+        self.items = QtW.QListWidget()
+        self.items.setSelectionMode(QtW.QAbstractItemView.NoSelection)
+        self.items.setWordWrap(True)
+        self.items.setStyleSheet(
+            "QListWidget { background:white; border:1px solid #d9e7f7; border-radius:10px; padding:6px; }"
+            "QListWidget::item { padding:6px 8px; border-bottom:1px solid #e8f0fa; }"
+        )
+        self.items.addItems(list(lines))
+        layout.addWidget(self.items, 1)
+        actions = QtW.QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(button("关闭", self.accept, "primary"))
+        layout.addLayout(actions)
+        fit_screen(self, 760, 520)
 
 
 def course_cell(section, index):
@@ -158,21 +186,37 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
             combo.setCurrentText(previous)
             combo.blockSignals(False)
         formal = self.mode == "正式选课"
-        settled = formal and self.data.selector.is_settled(self.data.student, self.term)
+        settled = self.data.selector.is_settled(self.data.student, self.term)
+        current_term = self.data.progress(self.data.student)[0]
+        same_term = self.term == current_term
+        opened = self.data.is_open(self.term)
         confirmed = formal and self.data.selector.confirmed(self.data.student, self.term)
-        if settled:
+        if formal and settled:
             self.confirm_button.setText("已结算")
             self.confirm_button.setEnabled(False)
         elif formal:
-            self.confirm_button.setText("已确认" if confirmed else "确认正式课表")
-            self.confirm_button.setEnabled(not confirmed)
+            if not same_term:
+                self.confirm_button.setText("非当前学期")
+                self.confirm_button.setEnabled(False)
+            elif not opened:
+                self.confirm_button.setText("未开放")
+                self.confirm_button.setEnabled(False)
+            else:
+                self.confirm_button.setText("已确认" if confirmed else "确认正式课表")
+                self.confirm_button.setEnabled(not confirmed)
         else:
             self.confirm_button.setText("核对学分")
             self.confirm_button.setEnabled(True)
         self.pending_button.setText(f"待修 {len(self.data.pending)}")
         credits = calculate_credits(self.picked)
+        if settled:
+            formal_status = "已结算"
+        elif not same_term:
+            formal_status = "非当前学期"
+        else:
+            formal_status = "开放中" if opened else "未开放"
         self.stats(("本学期已选", f"{len(self.picked)} 门"), ("已选学分", f"{credits:g}"),
-                   ("正式选课", "开放中" if self.data.is_open(self.term) else "未开放"))
+                   ("正式选课", formal_status))
 
     def reset(self):
         self.credit_filter.setCurrentIndex(0)
@@ -368,7 +412,9 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
                 lines.append(f"{cid}  {course.name}（{course.category}，{course.credits:g} 学分，建议第 {course.term} 学期）")
             else:
                 lines.append(cid)
-        QtW.QMessageBox.information(self, f"缺修必修课程（共 {len(lines)} 门）", "\n".join(lines))
+        dialog = DetailListDialog(self, f"缺修必修课程（共 {len(lines)} 门）", lines)
+        dialog.exec_()
+        dialog.deleteLater()
 
     def show_passed_courses(self):
         full = self.full_audit.isChecked()
@@ -383,7 +429,9 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
                 f"第 {row['semester_id']} 学期  {row['course_id']}  {row['course_name']}"
                 f"（{row['category']}，{row['credits']:g} 学分{score_text}）"
             )
-        QtW.QMessageBox.information(self, f"已修课程明细（共 {len(lines)} 门）", "\n".join(lines))
+        dialog = DetailListDialog(self, f"已修课程明细（共 {len(lines)} 门）", lines)
+        dialog.exec_()
+        dialog.deleteLater()
 
     def show_credits(self):
         setup(self.table_credits, ["类别", "已获得", "要求", "剩余", "进度", "完成度"],
@@ -402,7 +450,8 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
             append(self.table_credits, category, earned, target, max(0, target - earned), group(bar),
                    f"{ratio:.1%}")
         total = result["total"]
+        required_total = result.get("required_total", GRADUATION_MIN_CREDITS)
         scope = "全部已通过" if full else f"第 {self.term} 学期开始前"
-        self.label_credits.setText(f"{scope}    {total:g} / {GRADUATION_MIN_CREDITS:g} 学分")
+        self.label_credits.setText(f"{scope}    {total:g} / {required_total:g} 学分")
         self.feedback("已满足毕业要求" if result["eligible"] else
                       f"尚未达到毕业要求，未通过必修课 {len(result['missing'])} 门。仅统计已通过课程。")

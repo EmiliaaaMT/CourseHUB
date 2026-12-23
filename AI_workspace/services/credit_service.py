@@ -1,5 +1,6 @@
 """学分统计与限制检查模块（按课程编号去重，避免重复统计）。"""
 from decimal import Decimal
+import math
 
 from config import (
     CATEGORY_MIN_CREDITS,
@@ -46,9 +47,12 @@ def _read_rule_number(db, rule_key, default_value):
     if not row:
         return default_value
     try:
-        return float(row[0])
+        value = float(row[0])
     except (TypeError, ValueError):
         return default_value
+    if not math.isfinite(value):
+        return default_value
+    return value
 
 
 def term_limits(db, semester_id):
@@ -130,6 +134,7 @@ def graduation(db, student_id, before_term=None):
     return {
         "eligible": eligible,
         "total": total,
+        "required_total": float(min_total),
         "earned": earned_float,
         "remaining": remaining,
         "missing": sorted(missing_required),

@@ -289,12 +289,61 @@ class ImprovementsTest(unittest.TestCase):
         ok_drop, msg_drop = self.selector.drop_course("stu_s1", cid, "formal")
         self.assertFalse(ok_drop)
         self.assertIn("第 1 学期", msg_drop)
+        self.assertEqual(
+            self.selector.availability_for_term("stu_s1", 5, s5_classes, "formal")[cid][0],
+            "未开放",
+        )
 
         # 大三学生（current_term=5）可正常正式选课及自动转正
         self.assertTrue(self.selector.select_course("stu_s5", cid, "mock")[0])
         promo_s5 = self.selector.promote_mock_to_formal("stu_s5")
         self.assertIn(cid, promo_s5["promoted"])
         self.assertTrue(self.selector.drop_course("stu_s5", cid, "formal")[0])
+
+    def test_manual_passed_course_is_completed_without_settlement(self):
+        """管理员手动标记已修、但没有结算记录时，模拟/正式均显示已修完。"""
+        self.assertTrue(self.admin.create_user("stu_manual", "手动已修", "student", "1234")[0])
+        self.assertTrue(self.admin.create_user("T904", "陈老师", "teacher", "123456")[0])
+        self.assertTrue(self.admin.create_course("MANUAL1", "手动已修课程", "个性课程", 2.0, 1)[0])
+        ok, msg, cid = self.session.teaching.create_teaching_class(
+            "MANUAL1", "T904", 1, "01", 30, [(0, 1, 2, "教一101")]
+        )
+        self.assertTrue(ok, msg)
+        self.assertTrue(self.selector.select_course("stu_manual", cid, "mock")[0])
+        self.admin.set_progress("stu_manual", 1, ["MANUAL1"])
+        self.assertFalse(self.selector.is_settled("stu_manual", 1))
+        classes = self.session.catalog.get_courses(semester_id=1)
+        for mode in ("mock", "formal"):
+            states = self.selector.availability_for_term("stu_manual", 1, classes, mode)
+            self.assertEqual(states[cid][0], "已修完")
+
+    def test_set_rules_is_atomic_and_rejects_nonfinite_numbers(self):
+        """多条规则一起保存；任一项失败不得部分生效，nan/inf 也不得写入。"""
+        before = self.admin.get_rules()
+        ok, _ = self.admin.set_rules({
+            "min_credits_per_semester": "15",
+            "max_credits_per_semester": "40",
+            "graduation_min_credits": "-1",
+        })
+        self.assertFalse(ok)
+        self.assertEqual(self.admin.get_rules(), before)
+        for bad in ("nan", "inf", "-inf"):
+            self.assertFalse(self.admin.set_rule("max_credits_per_semester", bad)[0])
+        self.assertTrue(self.admin.set_rules({
+            "min_credits_per_semester": "15",
+            "max_credits_per_semester": "40",
+            "graduation_min_credits": "150",
+        })[0])
+        rules = self.admin.get_rules()
+        self.assertEqual(rules["max_credits_per_semester"], "40")
+        self.assertEqual(rules["graduation_min_credits"], "150")
+
+    def test_graduation_reports_effective_required_total(self):
+        """毕业审核返回当前生效的总学分门槛，供界面直接显示。"""
+        self.assertTrue(self.admin.set_rule("graduation_min_credits", "150")[0])
+        self.assertTrue(self.session.register("门槛测试", "stu_limit", "1234", "1234")[0])
+        report = self.selector.graduation("stu_limit")
+        self.assertEqual(report["required_total"], 150.0)
 
 
 if __name__ == "__main__":

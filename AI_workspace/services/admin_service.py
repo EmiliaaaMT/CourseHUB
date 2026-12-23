@@ -1,8 +1,9 @@
 """管理员后台管理服务：用户、课程、学期开放时间、规则参数和数据导入。"""
 from datetime import datetime
 import sqlite3
+import math
 
-from config import MIN_PASSWORD_LENGTH
+from config import MAX_TERM_CREDITS, MIN_PASSWORD_LENGTH, MIN_TERM_CREDITS
 from database.connection import get_connection
 from database.import_data import import_electives, PUBLIC
 from contextlib import closing, contextmanager
@@ -426,8 +427,9 @@ class AdminService:
         finally:
             conn.close()
 
-    def set_rule(self, rule_key, rule_value, description=""):
-        """更新或新增一条系统规则参数（对学分类规则做数值校验与交叉检查）。"""
+    @staticmethod
+    def _normalize_rule_value(rule_key, rule_value):
+        """规范化单条规则；数值型规则必须是有限、符合范围的数字。"""
         text_value = str(rule_value).strip()
         numeric_rules = (
             "min_credits_per_semester",
@@ -437,52 +439,80 @@ class AdminService:
         if rule_key in numeric_rules:
             try:
                 num = float(text_value)
-            except ValueError:
-                return False, "规则值必须为数字。"
+            except (TypeError, ValueError):
+                return None, "规则值必须为数字。"
+            if not math.isfinite(num):
+                return None, "规则值必须为有限数字。"
             if num < 0 or (rule_key != "min_credits_per_semester" and num <= 0):
-                return False, "学分规则数值无效。"
+                return None, "学分规则数值无效。"
             text_value = f"{num:g}"
+        return text_value, ""
+
+    def set_rules(self, values, descriptions=None):
+        """一次性校验并保存多条规则；任意一条失败时不写入任何修改。"""
+        descriptions = descriptions or {}
+        normalized = {}
+        for rule_key, rule_value in values.items():
+            text_value, error = self._normalize_rule_value(rule_key, rule_value)
+            if error:
+                return False, error
+            normalized[rule_key] = text_value
 
         conn = get_connection(self.db_path)
         try:
-            if rule_key == "min_credits_per_semester":
-                max_row = conn.execute(
-                    "SELECT rule_value FROM system_rules WHERE rule_key = 'max_credits_per_semester'"
-                ).fetchone()
-                if max_row and float(text_value) > float(max_row[0]):
-                    return False, "每学期最低学分不能高于最高学分。"
-            elif rule_key == "max_credits_per_semester":
-                min_row = conn.execute(
-                    "SELECT rule_value FROM system_rules WHERE rule_key = 'min_credits_per_semester'"
-                ).fetchone()
-                if min_row and float(text_value) < float(min_row[0]):
-                    return False, "每学期最高学分不能低于最低学分。"
+            conn.execute("BEGIN IMMEDIATE")
+            stored = {
+                row["rule_key"]: row["rule_value"]
+                for row in conn.execute("SELECT rule_key, rule_value FROM system_rules")
+            }
+            effective = dict(stored)
+            effective.update(normalized)
 
-            exists = conn.execute("SELECT 1 FROM system_rules WHERE rule_key = ?", (rule_key,)).fetchone()
-            if exists:
-                conn.execute(
-                    "UPDATE system_rules SET rule_value = ? WHERE rule_key = ?",
-                    (text_value, rule_key),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO system_rules (rule_key, rule_value, description) VALUES (?, ?, ?)",
-                    (rule_key, text_value, description),
-                )
-            if rule_key == "min_credits_per_semester":
-                conn.execute(
-                    "UPDATE semesters SET min_credits = ? WHERE semester_id BETWEEN 1 AND 6",
-                    (float(text_value),),
-                )
-            elif rule_key == "max_credits_per_semester":
-                conn.execute(
-                    "UPDATE semesters SET max_credits = ?",
-                    (float(text_value),),
-                )
+            def effective_number(key, default):
+                try:
+                    value = float(effective.get(key, default))
+                except (TypeError, ValueError):
+                    return default
+                return value if math.isfinite(value) else default
+
+            min_value = effective_number("min_credits_per_semester", MIN_TERM_CREDITS)
+            max_value = effective_number("max_credits_per_semester", MAX_TERM_CREDITS)
+            if min_value > max_value:
+                conn.rollback()
+                return False, "每学期最低学分不能高于每学期最高学分。"
+
+            for rule_key, text_value in normalized.items():
+                if rule_key in stored:
+                    conn.execute(
+                        "UPDATE system_rules SET rule_value = ? WHERE rule_key = ?",
+                        (text_value, rule_key),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO system_rules (rule_key, rule_value, description) VALUES (?, ?, ?)",
+                        (rule_key, text_value, descriptions.get(rule_key, "")),
+                    )
+                if rule_key == "min_credits_per_semester":
+                    conn.execute(
+                        "UPDATE semesters SET min_credits = ? WHERE semester_id BETWEEN 1 AND 6",
+                        (float(text_value),),
+                    )
+                elif rule_key == "max_credits_per_semester":
+                    conn.execute(
+                        "UPDATE semesters SET max_credits = ?",
+                        (float(text_value),),
+                    )
             conn.commit()
             return True, "规则已保存。"
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
+
+    def set_rule(self, rule_key, rule_value, description=""):
+        """更新或新增一条系统规则参数（对学分类规则做数值校验与交叉检查）。"""
+        return self.set_rules({rule_key: rule_value}, {rule_key: description})
 
     def get_summary_stats(self):
         """返回管理员首页统计数字。"""

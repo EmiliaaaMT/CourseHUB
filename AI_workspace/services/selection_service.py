@@ -462,22 +462,24 @@ class SelectionService:
             not_current_term = mode == "formal" and current_term != semester_id
             if mode == "formal" and (is_settled or not_current_term):
                 opened = False
-            passed_in_term = rules.passed(db, student_id, semester_id + 1) if is_settled else set()
+            # 已通过记录不仅来自正常结算，也可能由管理员维护或旧库迁移而来。
+            # 只要截至该学期已通过，就统一显示“已修完”，不再取决于是否有选课记录。
+            completed = rules.passed(db, student_id, semester_id + 1)
             for target in classes:
                 if target.semester_id != semester_id:
                     continue
-                if is_settled and target.course_id in passed_in_term:
-                    status = "已修完", "本学期已结算，该课程已通过"
+                if target.course_id in completed:
+                    reason = "本学期已结算，该课程已通过" if is_settled else "截至本学期，该课程已通过"
+                    status = "已修完", reason
+                elif is_settled and mode == "formal":
+                    status = "未开放", "当前学期已结算"
+                elif not_current_term:
+                    # 旧库中的跨学期正式记录也不能继续显示为可操作的本学期选课。
+                    status = "未开放", f"当前处于第 {current_term} 学期，仅可参加本学期的正式选课"
                 elif chosen.get(target.course_id) == target.class_id:
                     status = "已选", ""
                 elif not opened:
-                    if is_settled:
-                        reason = "当前学期已结算"
-                    elif not_current_term:
-                        reason = f"当前处于第 {current_term} 学期，仅可参加本学期的正式选课"
-                    else:
-                        reason = "当前学期未开放正式选课"
-                    status = "未开放", reason
+                    status = "未开放", "当前学期未开放正式选课"
                 elif mode == "formal" and count_formal_enrolled(db, target.class_id) >= target.capacity:
                     status = "已满", "该教学班暂无剩余名额"
                 else:
