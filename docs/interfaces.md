@@ -1,6 +1,6 @@
 # 前后端对接
 
-在 AI_workspace 下执行以下命令。界面入口是 main.py 或 python -m windows。测试使用独立临时库。
+在项目根目录下执行以下命令。界面入口是 main.py 或 python -m windows。测试使用独立临时库。
 
 ```powershell
 $python = 'D:\Python_Envs\GISlanguage_task12\python.exe'

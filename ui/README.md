@@ -1,6 +1,6 @@
 # CourseHUB 前端界面
 
-在 AI_workspace 运行 main.py 或 python -m windows。首次空库启动只创建管理员 `admin`，初始密码 `123456`。学生自行注册。操作会写入本地 SQLite，退出后保留。勿输入真实个人信息。
+在 项目根目录 运行 main.py 或 python -m windows。首次空库启动只创建管理员 `admin`，初始密码 `123456`。学生自行注册。操作会写入本地 SQLite，退出后保留。勿输入真实个人信息。
 
 1. 管理员在数据导入页选取八学期教学班工作簿，预览后确认导入。在用户编辑页设置当前学期与已修课程。
 2. 教师选择学期和课程，按不同班号分别添加教学班。
@@ -40,7 +40,7 @@
 
 [登录窗口](../windows/login_window.py)包含注册弹窗，[管理员窗口](../windows/admin_window.py)包含工作簿预览、结算与加课弹窗。会话和身份切换由 [session.py](../windows/session.py) 对接服务。窗口公共控件见 [common.py](../windows/common.py)，界面标签见 [constants.py](../windows/constants.py)。
 
-- `ui/designer` 内的四个表单可用 Qt Designer 编辑。更新后从 `AI_workspace` 运行下方命令重新生成 Python 文件。
+- `ui/designer` 内的四个表单可用 Qt Designer 编辑。更新后从 项目根目录 运行下方命令重新生成 Python 文件。
 - `windows` 负责窗口交互，`resources/styles/coursehub.qss` 管理公共样式。窗口标题、校徽和校色由 `windows/common.py` 与样式表统一设置。校徽来自 `resources/images/wut_emblem.png`，背景插画为 `resources/images/valley.svg`。
 - 登录页的姓名与学号在 `windows/login_window.py` 维护。角色窗口隐藏旧侧栏团队占位控件。修改课程树结构时先编辑 `designer/student.ui`，再生成 `generated/ui_student.py`。
 

@@ -1,8 +1,0 @@
-# Python 3.11（sqlite3 由标准库提供）
-
-# 运行依赖
-PyQt5==5.15.11
-openpyxl
-
-# 开发工具（Qt Designer）
-pyqt5-tools==5.15.11.4.0

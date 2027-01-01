@@ -47,6 +47,35 @@ class UiTest(unittest.TestCase):
         self.addCleanup(win.close)
         return win
 
+    def test_admin_student_password(self):
+        from windows.admin_window import NewUserDialog
+        win = self.window("admin")
+
+        def fill(dialog):
+            dialog.inputs[0].setText("S102")
+            dialog.inputs[1].setText("新学生")
+            dialog.inputs[3].setText("地信")
+            dialog.save()
+            self.assertIn("至少", dialog.error.text())
+            dialog.password.setText("test-pass")
+            dialog.inputs[2].setCurrentText("教师")
+            self.assertTrue(dialog.password.isHidden())
+            self.assertEqual(dialog.password.text(), "")
+            dialog.inputs[2].setCurrentText("学生")
+            dialog.password.setText("test-pass")
+            dialog.confirm_password.setText("different")
+            dialog.save()
+            self.assertIn("不一致", dialog.error.text())
+            dialog.confirm_password.setText("test-pass")
+            dialog.save()
+            return dialog.result()
+
+        with patch.object(NewUserDialog, "exec_", fill):
+            win.edit_user(None)
+        session = Session(self.path)
+        self.assertFalse(session.authenticate("S102", "demo"))
+        self.assertEqual(session.authenticate("S102", "test-pass"), "student")
+
     def test_login(self):
         login = LoginWindow(self.data)
         login.setAttribute(Qt.WA_DontShowOnScreen)

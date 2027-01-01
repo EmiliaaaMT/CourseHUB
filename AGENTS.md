@@ -4,93 +4,19 @@
 
 ## 项目目录结构
 
-从 `CourseHUB/AI_workspace/` 开发、启动和测试。下方按实际文件列出，图标和旧版截图只列目录。仓库根目录另有 [目录说明](../docs/目录说明README.md) 和共用的 `.gitignore`。
+开发、启动和测试均从仓库根目录进行。详见[目录与文档导航](docs/README.md)。
 
 ```text
-AI_workspace/
-├── AGENTS.md                      # 协作分工与开发规范
-├── config.py                      # 学分规则
-├── main.py                        # 程序启动入口
-├── README.md                      # 项目说明
-├── requirements.txt               # Python 依赖
-├── data/                          # 排课输入和内置课程
-│   ├── CourseHUB_全校选修课程清单.xlsx  # 200 门公共课，兼容单表维护
-│   └── gis2024.json              # 68 门方案课程及直接先修关系
-├── database/                      # SQLite 数据管理
-│   ├── __init__.py
-│   ├── connection.py             # 数据库连接
-│   ├── import_data.py            # 四表班表预检、导入和旧版单表兼容
-│   ├── init_db.py                # 增量初始化、培养方案和管理员
-│   └── schema.sql                # 表、索引和触发器
-├── docs/                          # 项目文档
-│   ├── database_design.md        # 数据表、事务与结算范围
-│   ├── interfaces.md             # 文件字段、接口与联调
-│   ├── requirements.md           # 业务需求
-│   ├── user_manual.md            # 操作手册
-│   ├── 培养方案核对.md           # 课程名称与先修关系核对
-│   ├── 模拟数据生成规则.md       # 班表和账号表的生成规则
-│   └── 版本更新说明.md           # 八学期选课与结算更新
-├── models/                        # 用户、课程与教学班实体
-│   ├── __init__.py
-│   ├── admin.py
-│   ├── course.py
-│   ├── student.py
-│   ├── teacher.py
-│   ├── teaching_class.py
-│   └── user.py
-├── resources/                     # 静态资源
-│   ├── icons/                    # SVG 图标
-│   ├── images/                   # 校徽和背景插画
-│   │   ├── valley.svg
-│   │   └── wut_emblem.png
-│   └── styles/                   # 界面样式
-│       └── coursehub.qss
-├── services/                      # 业务逻辑
-│   ├── __init__.py
-│   ├── admin_service.py          # 用户与课程管理、学期窗口、逐人结算和重置
-│   ├── conflict_service.py       # 时间冲突检查
-│   ├── course_service.py         # 课程、教学班与时段批量查询
-│   ├── credit_service.py         # 学分与毕业审核
-│   ├── login_service.py          # 账号创建、身份验证与管理员校验
-│   ├── prerequisite_service.py   # 先修、同修和退选保护
-│   ├── rules.py                  # 统一选课判定
-│   ├── schedule_service.py       # 课表与名单查询
-│   ├── selection_service.py      # 选退、自动补选、转正与课表确认
-│   └── teaching_service.py       # 教师开班、调课与名单
-├── tests/                         # 使用临时库的自动化测试
-│   ├── test_conflict.py          # 时间冲突
-│   ├── test_credit.py            # 学分边界与毕业审核
-│   ├── test_database.py          # 建库、班表预检及导入、八学期流程
-│   ├── test_selection.py         # 登录、选退、补修、结算和重置
-│   └── test_ui.py                # 窗口交互与刷新
-├── ui/                            # 前端界面
-│   ├── __init__.py
-│   ├── README.md                 # 前端维护与联调
-│   ├── designer/                 # Qt Designer 原始表单
-│   │   ├── admin.ui
-│   │   ├── login.ui
-│   │   ├── student.ui
-│   │   └── teacher.ui
-│   ├── generated/                # 由表单生成的 Python 代码
-│   │   ├── __init__.py
-│   │   ├── ui_admin.py
-│   │   ├── ui_login.py
-│   │   ├── ui_student.py
-│   │   └── ui_teacher.py
-│   └── preview/                  # 旧版布局截图
-└── windows/                       # 窗口控制与服务对接
-    ├── __init__.py
-    ├── __main__.py                # python -m windows 启动入口
-    ├── admin_window.py            # 管理、导入、结算与加课
-    ├── common.py                  # 窗口、表格和控件共用逻辑
-    ├── constants.py               # 共用界面标签
-    ├── login_window.py            # 登录与学生注册
-    ├── session.py                 # 身份、学期状态与服务调用
-    ├── student_window.py          # 选课、课表与学分
-    └── teacher_window.py          # 教学班、课表与名单
+CourseHUB/
+├── main.py、config.py、requirements.txt   程序入口、配置和依赖
+├── README.md、AGENTS.md、.gitignore        使用入口、协作指南和忽略规则
+├── data/                                  课程源数据、教学班和账号表
+├── database/                              建库、连接、导入和本机数据库
+├── docs/                                  项目说明、实验报告和截图
+├── models/、services/                     数据模型与业务逻辑
+├── ui/、windows/、resources/               Qt 界面、窗口控制与资源
+└── scripts/、tests/                       数据生成、校验和自动化测试
 ```
-
-`database/coursehub.db` 在本地启动时创建。八学期班表和账号查阅表由排课脚本生成，交付要求见[模拟数据生成规则](docs/模拟数据生成规则.md)。本次功能变化见[版本更新说明](docs/版本更新说明.md)。
 
 ## 1. 项目概述
 
@@ -180,7 +106,7 @@ CourseHUB 是一款基于 Python、PyQt5 和 SQLite 开发的高校学生选课�
 | README.md | 余 | 项目说明 |
 | AGENTS.md | 余 | Agent协作规范 |
 | requirements.txt | 余 | 项目依赖管理 |
-| ../.gitignore | 余 | 仓库共用的 Git 忽略规则 |
+| .gitignore | 余 | 仓库共用的 Git 忽略规则 |
 | docs/ | 余 | 项目需求及开发文档 |
 | data/ | 余 | 原始数据及培养方案 |
 | ui/ | 王 | Qt界面设计文件 |
@@ -691,7 +617,7 @@ CourseHUB 是一款基于 Python、PyQt5 和 SQLite 开发的高校学生选课�
 
 ## 9.1 分支管理
 
-本项目只有一个分支main，所有改动在此分支进行即可。
+仓库有 main 和成员开发分支。操作前用 git status -sb 核对当前分支，按本次任务约定提交和合并。
 
 ## 9.2 提交信息规范
 
@@ -804,7 +730,7 @@ CourseHUB 是一款基于 Python、PyQt5 和 SQLite 开发的高校学生选课�
 8. 学生退课后相关数据同步更新。
 9. 检查未来学期记录不能提前满足先修。同学期已通过的课程不可重复选入。第八学期通过的课程只计入全部学期审核。
 
-在 `AI_workspace` 运行[接口文档](docs/interfaces.md)中的测试命令。使用临时数据库和内存工作簿，不改动本机演示数据。
+在仓库根目录 运行[接口文档](docs/interfaces.md)中的测试命令。使用临时数据库和内存工作簿，不改动本机演示数据。
 
 ---
 
