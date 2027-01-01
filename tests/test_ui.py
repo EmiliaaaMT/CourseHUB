@@ -76,6 +76,20 @@ class UiTest(unittest.TestCase):
         self.assertFalse(session.authenticate("S102", "demo"))
         self.assertEqual(session.authenticate("S102", "test-pass"), "student")
 
+    def test_startup_retry_and_cancel(self):
+        from windows import __main__ as startup
+        from sqlite3 import OperationalError, SQLITE_BUSY
+        error = OperationalError("database is locked")
+        error.sqlite_errorcode = SQLITE_BUSY
+        window = object()
+        with patch.object(startup, "LoginWindow", side_effect=[error, window, error]), \
+                patch.object(startup.traceback, "print_exc"), \
+                patch.object(QtW.QMessageBox, "critical",
+                             side_effect=[QtW.QMessageBox.Retry, QtW.QMessageBox.Cancel]) as prompt:
+            self.assertIs(startup.open_login(), window)
+            self.assertIn("数据库正忙", prompt.call_args.args[2])
+            self.assertIsNone(startup.open_login())
+
     def test_login(self):
         login = LoginWindow(self.data)
         login.setAttribute(Qt.WA_DontShowOnScreen)
@@ -176,6 +190,26 @@ class UiTest(unittest.TestCase):
         self.assertEqual(win.table_courses.topLevelItemCount(), 0)
         win.btn_reset.click()
         self.assertEqual(win.table_courses.topLevelItem(0).childCount(), 2)
+
+    def test_course_controls_follow_viewport(self):
+        win = self.window("student")
+        tree = win.table_courses
+        win.list_course_tree(win.visible_classes * 40)
+        self.app.processEvents()
+        course = tree.topLevelItem(0)
+        first, last = course.child(0), course.child(course.childCount() - 1)
+        self.assertIsNotNone(tree.itemWidget(first, 6))
+        self.assertIsNone(tree.itemWidget(last, 6))
+        with patch.object(win, "change") as change:
+            tree.scrollToBottom()
+            self.app.processEvents()
+            self.assertIsNone(tree.itemWidget(first, 6))
+            self.assertIsNotNone(tree.itemWidget(last, 5))
+            tree.itemWidget(last, 6).findChild(QtW.QPushButton).click()
+            change.assert_called_once_with(last.data(0, Qt.UserRole), False)
+        tree.scrollToTop()
+        self.app.processEvents()
+        self.assertIsNotNone(tree.itemWidget(first, 6))
 
     def test_selection_and_schedule(self):
         win = self.window("student")

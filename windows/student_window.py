@@ -2,7 +2,7 @@
 from functools import partial
 
 from PyQt5 import QtWidgets as QtW
-from PyQt5.QtCore import Qt, QSize, QTimer
+from PyQt5.QtCore import Qt, QSize, QTimer, QSignalBlocker, QEvent
 
 from ui.generated.ui_student import Ui_StudentWindow
 from .common import (
@@ -105,6 +105,24 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
         self.layout_picked.addWidget(self.confirm_button)
         self.pending_button = button("待修",self.show_pending)
         self.collapsed = set()
+        self.control_rows = []
+        self.course_icons = [icon(name, color) for name, color, _ in COLORS]
+        tree = self.table_courses
+        tree.setIndentation(16)
+        header = tree.header()
+        header.setMinimumSectionSize(44)
+        for i, width in enumerate(self.tree_column_widths()):
+            if width:
+                tree.setColumnWidth(i, width)
+            header.setSectionResizeMode(i, header.Stretch if not width else header.Interactive)
+        # 等 Qt 完成滚动、展开和布局后，只补齐当前视口需要的控件。
+        self.controls_timer = QTimer(self)
+        self.controls_timer.setSingleShot(True)
+        self.controls_timer.timeout.connect(self.fill_visible_controls)
+        tree.viewport().installEventFilter(self)
+        for signal in (tree.verticalScrollBar().valueChanged, tree.verticalScrollBar().rangeChanged,
+                       tree.expanded, tree.collapsed):
+            signal.connect(lambda *_: self.controls_timer.start(0))
         actions = QtW.QHBoxLayout()
         self.btn_refresh = button("刷新", self.refresh)
         actions.addWidget(self.pending_button)
@@ -219,10 +237,12 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
                    ("正式选课", formal_status))
 
     def reset(self):
-        self.credit_filter.setCurrentIndex(0)
-        self.edit_query.clear()
-        for combo in (self.combo_category, self.combo_day, self.combo_status):
-            combo.setCurrentIndex(0)
+        with QSignalBlocker(self.edit_query):
+            self.edit_query.clear()
+        for combo in (self.credit_filter, self.combo_category, self.combo_day, self.combo_status):
+            with QSignalBlocker(combo):
+                combo.setCurrentIndex(0)
+        self.show_courses()
 
     def matches(self, section):
         course = section.course
@@ -248,6 +268,42 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
     def list_course_tree(self, sections):
         """自主选课：按课程分组的两级树，一级课程、二级教学班。"""
         tree = self.table_courses
+        tree.setUpdatesEnabled(False)
+        try:
+            self.populate_course_tree(sections)
+        finally:
+            tree.setUpdatesEnabled(True)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.table_courses.viewport():
+            self.controls_timer.start(0)
+        return super().eventFilter(obj, event)
+
+    def fill_visible_controls(self):
+        tree = self.table_courses
+        if self.stack.currentWidget() is not self.page_courses:
+            return
+        height = tree.viewport().height()
+        item = tree.itemAt(1, 1)
+        visible = []
+        while item is not None and tree.visualItemRect(item).top() < height:
+            if item.parent() is not None:
+                visible.append(item)
+            item = tree.itemBelow(item)
+        # 滚动后回收离屏控件，防止浏览完整学期后又积累数百个按钮。
+        for item in self.control_rows:
+            if item not in visible:
+                tree.removeItemWidget(item, 5)
+                tree.removeItemWidget(item, 6)
+        for item in visible:
+            if tree.itemWidget(item, 6) is None:
+                status, action = self.controls(item.data(0, Qt.UserRole))
+                tree.setItemWidget(item, 5, status)
+                tree.setItemWidget(item, 6, group(action))
+        self.control_rows = visible
+
+    def populate_course_tree(self, sections):
+        tree = self.table_courses
         groups = {}
         for section in sections:
             groups.setdefault(section.course.code, []).append(section)
@@ -260,14 +316,8 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
                 self.collapsed.add(node.text(1))
         scroll = tree.verticalScrollBar()
         position = scroll.value()
+        self.control_rows.clear()
         tree.clear()
-        header = tree.header()
-        header.setMinimumSectionSize(44)
-        for i, width in enumerate(self.tree_column_widths()):
-            if width:
-                tree.setColumnWidth(i, width)
-            header.setSectionResizeMode(i, header.Stretch if not width else header.Interactive)
-        tree.setIndentation(16)
         self.visible_classes = sections
         for classes in groups.values():
             course = classes[0].course
@@ -279,25 +329,22 @@ class StudentWindow(RoleWindow, Ui_StudentWindow):
             parent.setText(4, f"{len(classes)} 个教学班")
             parent.setData(0, Qt.UserRole, None)
             color_idx = self.data.course_index.get(course.code, 0)
-            name, color, _ = COLORS[color_idx % len(COLORS)]
-            parent.setIcon(0, icon(name, color))
+            parent.setIcon(0, self.course_icons[color_idx % len(self.course_icons)])
             font = parent.font(0)
             font.setBold(True)
             parent.setFont(0, font)
             parent.setSizeHint(0, QSize(0, 44))
             parent.setExpanded(course.code not in self.collapsed)
             for section in classes:
-                status, action = self.controls(section)
                 child = QtW.QTreeWidgetItem(parent)
                 child.setText(0, f"{section.teacher}  {section.number} 班")
                 child.setText(1, time_text(section))
                 child.setText(4, f"{section.enrolled} / {section.capacity}")
                 child.setData(0, Qt.UserRole, section)
                 child.setSizeHint(0, QSize(0, max(56, len(section.slots) * 22 + 10)))
-                tree.setItemWidget(child, 5, status)
-                tree.setItemWidget(child, 6, group(action))
         tree.doItemsLayout()
         scroll.setValue(position)
+        self.fill_visible_controls()
         if sections:
             self.feedback(f"共 {len(groups)} 门课程 / {len(sections)} 个教学班    ·    点击教学班查看详情和先修要求")
         else:

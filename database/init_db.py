@@ -88,6 +88,22 @@ def sync_credit_limits(conn):
                     WHERE rule_key='min_credits_per_semester' AND description='默认每学期最低学分'""")
 
 
+def _defaults_ready(conn):
+    """已有库只读核对默认项，避免多开时为 INSERT OR IGNORE 等待写锁。"""
+    if not conn.execute("SELECT 1 FROM seed_versions WHERE version='gis2024-v2'").fetchone():
+        return False
+    if not conn.execute("SELECT 1 FROM training_plans WHERE plan_id=?", (DEFAULT_PLAN_ID,)).fetchone():
+        return False
+    if not conn.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
+        return False
+    terms = dict(conn.execute("SELECT semester_id, min_credits FROM semesters"))
+    rules = dict(conn.execute("SELECT rule_key, description FROM system_rules"))
+    return (all(term in terms for term, _ in DEFAULT_SEMESTERS)
+            and all(terms.get(term) == 0 for term in NO_MINIMUM_TERMS)
+            and all(key in rules for key, _, _ in DEFAULT_RULES)
+            and rules["min_credits_per_semester"] != "默认每学期最低学分")
+
+
 def init_database(db_path=None, schema_path=None):
     """创建全部数据表，并补齐默认培养方案、8个学期和规则。"""
     target = resolve_db_path(db_path)
@@ -102,6 +118,8 @@ def init_database(db_path=None, schema_path=None):
         # 1. 建表（schema.sql 里都用了 IF NOT EXISTS，不会覆盖旧表数据）
         conn.executescript(schema_sql)
         conn.execute("PRAGMA foreign_keys = ON;")
+        if _defaults_ready(conn):
+            return target
 
         # 2. 插入默认培养方案（如果已存在则忽略）
         conn.execute(

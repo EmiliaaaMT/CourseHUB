@@ -70,13 +70,13 @@ class Session:
         self.teacher_id = getattr(user,"teacher_id",None)
         self.term = self.progress(self.student)[0] if self.student else 1
         self.entered = None
-        self.reload()
+        self.reload(class_term=self.term if self.student else None)
         return user.role
 
     def progress(self, student):
         return self.admin.get_progress(student)
 
-    def reload(self):
+    def reload(self, *, class_term=None):
         # 学生仅加载本人账号信息，避免把全量教师/管理员账号拉入内存
         if getattr(self, "student", None):
             users = self.admin.list_users(keyword=self.account)
@@ -91,7 +91,7 @@ class Session:
         by_code = {c.code: c for c in self.courses}
         for c in self.courses:
             c.prerequisite = c.get_prerequisite_text()
-        self.classes = self.catalog.get_courses()
+        self.classes = self.catalog.get_courses(semester_id=class_term)
         for t in self.classes:
             t.course = by_code[t.course_id]
             t.slots = t.get_slots_tuples()
@@ -110,7 +110,7 @@ class Session:
             self.selector.enter_semester(self.student,term,mode)
             self.entered = key
         if entering or refresh:
-            self.reload()
+            self.reload(class_term=term)
         ids = {t.class_id for t in self.selector.get_enrollments(self.student,term,mode)}
         self.picked = [t for t in self.classes if t.class_id in ids]
         self.states = self.selector.availability_for_term(self.student, term, self.classes, mode)
@@ -132,7 +132,7 @@ class Session:
                 result = self.selector.select_course(self.student,section.class_id,mode,replace_id=old)
         except GraduationError as exc:
             return False,str(exc)
-        self.reload()
+        self.reload(class_term=section.term)
         return result
 
     def roster(self,section):

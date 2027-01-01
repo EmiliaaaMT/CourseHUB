@@ -33,6 +33,18 @@ class TestDatabase(unittest.TestCase):
         self.assertTrue(ok,msg)
         return key
 
+    def test_second_session_during_write(self):
+        with closing(get_connection(self.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            Session(self.path)
+            self.assertTrue(writer.in_transaction)
+
+    def test_startup_repairs_missing_rule(self):
+        with closing(get_connection(self.path)) as db, db:
+            db.execute("DELETE FROM system_rules WHERE rule_key='max_credits_per_semester'")
+        Session(self.path)
+        self.assertEqual(self.admin.get_rules()["max_credits_per_semester"], "35")
+
     def test_seed_and_public(self):
         init_database(self.path)
         with closing(get_connection(self.path)) as db:
